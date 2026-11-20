@@ -1,0 +1,15 @@
+---
+description: Keep postman.json in sync whenever HTTP APIs change
+alwaysApply: true
+---
+
+# Postman collection
+
+Whenever you add, change, or remove an HTTP API endpoint, request/response shape, status code, or auth requirement:
+
+1. Update `postman.json` in the same task.
+2. One Postman request per real route only — no duplicate error-case requests.
+3. Use simple static URLs and static JSON payloads — no `{{variables}}`.
+4. Keep each request minimal: method, Content-Type, full URL, raw body.
+5. Never put Authorization / Bearer tokens (or placeholders that look like secrets) in `postman.json` — Postman vault blocks import. Add auth headers manually in Postman after login.
+6. Group by module (e.g. Auth). Do not leave `postman.json` stale after API work.

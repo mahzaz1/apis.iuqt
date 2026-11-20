@@ -1,0 +1,195 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"apis.iuqt/internal/modules/regions"
+
+	"github.com/joho/godotenv"
+)
+
+// Config holds application configuration loaded from environment variables.
+// Secrets must never be hardcoded.
+type Config struct {
+	AppEnv   string
+	HTTPAddr string
+	Region   string
+
+	MongoURI string
+	MongoDB  string
+
+	RedisAddr string
+
+	NATSURL string
+
+	JWTAccessSecret  string
+	JWTRefreshSecret string
+	JWTAccessTTL     time.Duration
+	JWTRefreshTTL    time.Duration
+
+	// DevPhoneOTP is the fixed development phone OTP. No SMS is sent while this flow is active.
+	DevPhoneOTP string
+
+	// CountryRegionMap holds optional overrides for dialing-code → country/region assignment.
+	CountryRegionMap map[string]regions.Assignment
+
+	SMTPHost     string
+	SMTPPort     string
+	SMTPUser     string
+	SMTPPassword string
+	EmailFrom    string
+
+	EmailCodeTTL           time.Duration
+	EmailCodeMaxAttempts   int
+	EmailResendMax         int
+	EmailResendCooldown    time.Duration
+}
+
+// Load reads configuration from the environment.
+// In local development it also loads variables from a .env file when present.
+func Load() (*Config, error) {
+	_ = godotenv.Load()
+
+	overrides, err := regions.ParseOverrides(os.Getenv("COUNTRY_REGION_MAP"))
+	if err != nil {
+		return nil, fmt.Errorf("COUNTRY_REGION_MAP: %w", err)
+	}
+
+	accessTTL, err := parseDuration(getEnv("JWT_ACCESS_TTL", "15m"))
+	if err != nil {
+		return nil, fmt.Errorf("JWT_ACCESS_TTL: %w", err)
+	}
+	refreshTTL, err := parseDuration(getEnv("JWT_REFRESH_TTL", "168h"))
+	if err != nil {
+		return nil, fmt.Errorf("JWT_REFRESH_TTL: %w", err)
+	}
+
+	emailCodeTTL, err := parseDuration(getEnv("EMAIL_CODE_TTL", "10m"))
+	if err != nil {
+		return nil, fmt.Errorf("EMAIL_CODE_TTL: %w", err)
+	}
+	emailResendCooldown, err := parseDuration(getEnv("EMAIL_RESEND_COOLDOWN", "60s"))
+	if err != nil {
+		return nil, fmt.Errorf("EMAIL_RESEND_COOLDOWN: %w", err)
+	}
+	emailMaxAttempts, err := parseInt(getEnv("EMAIL_CODE_MAX_ATTEMPTS", "5"))
+	if err != nil {
+		return nil, fmt.Errorf("EMAIL_CODE_MAX_ATTEMPTS: %w", err)
+	}
+	emailResendMax, err := parseInt(getEnv("EMAIL_RESEND_MAX", "5"))
+	if err != nil {
+		return nil, fmt.Errorf("EMAIL_RESEND_MAX: %w", err)
+	}
+
+	smtpUser := firstNonEmpty(os.Getenv("SMTP_USER"), os.Getenv("GMAIL_USER"))
+	smtpPassword := firstNonEmpty(os.Getenv("SMTP_PASSWORD"), os.Getenv("GMAIL_APP_PASSWORD"))
+	emailFrom := firstNonEmpty(os.Getenv("EMAIL_FROM"), smtpUser)
+
+	cfg := &Config{
+		AppEnv:   getEnv("APP_ENV", "development"),
+		HTTPAddr: getEnv("HTTP_ADDR", ":8080"),
+		Region:   os.Getenv("REGION"),
+
+		MongoURI: os.Getenv("MONGO_URI"),
+		MongoDB:  getEnv("MONGO_DB", "iuqt"),
+
+		RedisAddr: getEnv("REDIS_ADDR", "localhost:6379"),
+
+		NATSURL: getEnv("NATS_URL", "nats://localhost:4222"),
+
+		JWTAccessSecret:  os.Getenv("JWT_ACCESS_SECRET"),
+		JWTRefreshSecret: os.Getenv("JWT_REFRESH_SECRET"),
+		JWTAccessTTL:     accessTTL,
+		JWTRefreshTTL:    refreshTTL,
+
+		DevPhoneOTP:      getEnv("DEV_PHONE_OTP", "123456"),
+		CountryRegionMap: overrides,
+
+		SMTPHost:     getEnv("SMTP_HOST", "smtp.gmail.com"),
+		SMTPPort:     getEnv("SMTP_PORT", "587"),
+		SMTPUser:     smtpUser,
+		SMTPPassword: smtpPassword,
+		EmailFrom:    emailFrom,
+
+		EmailCodeTTL:         emailCodeTTL,
+		EmailCodeMaxAttempts: emailMaxAttempts,
+		EmailResendMax:       emailResendMax,
+		EmailResendCooldown:  emailResendCooldown,
+	}
+
+	if cfg.Region == "" {
+		return nil, fmt.Errorf("REGION is required")
+	}
+	if cfg.MongoURI == "" {
+		return nil, fmt.Errorf("MONGO_URI is required")
+	}
+	if cfg.MongoDB == "" {
+		return nil, fmt.Errorf("MONGO_DB is required")
+	}
+	if cfg.DevPhoneOTP == "" {
+		return nil, fmt.Errorf("DEV_PHONE_OTP is required")
+	}
+	if cfg.JWTAccessSecret == "" {
+		return nil, fmt.Errorf("JWT_ACCESS_SECRET is required")
+	}
+	if cfg.JWTRefreshSecret == "" {
+		return nil, fmt.Errorf("JWT_REFRESH_SECRET is required")
+	}
+	if cfg.JWTAccessTTL <= 0 {
+		return nil, fmt.Errorf("JWT_ACCESS_TTL must be positive")
+	}
+	if cfg.JWTRefreshTTL <= 0 {
+		return nil, fmt.Errorf("JWT_REFRESH_TTL must be positive")
+	}
+	if cfg.EmailCodeTTL <= 0 {
+		return nil, fmt.Errorf("EMAIL_CODE_TTL must be positive")
+	}
+	if cfg.EmailCodeMaxAttempts <= 0 {
+		return nil, fmt.Errorf("EMAIL_CODE_MAX_ATTEMPTS must be positive")
+	}
+	if cfg.EmailResendMax <= 0 {
+		return nil, fmt.Errorf("EMAIL_RESEND_MAX must be positive")
+	}
+	if cfg.EmailResendCooldown < 0 {
+		return nil, fmt.Errorf("EMAIL_RESEND_COOLDOWN must not be negative")
+	}
+
+	return cfg, nil
+}
+
+func getEnv(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func parseDuration(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q: %w", raw, err)
+	}
+	return d, nil
+}
+
+func parseInt(raw string) (int, error) {
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer %q: %w", raw, err)
+	}
+	return n, nil
+}

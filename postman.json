@@ -1,0 +1,320 @@
+{
+  "info": {
+    "_postman_id": "iuqt-api-collection",
+    "name": "IUQT API",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Auth",
+      "item": [
+        {
+          "name": "Register",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"3409086301\",\n  \"country_code\": \"+92\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/auth/register"
+          }
+        },
+        {
+          "name": "Register Verify",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"3409086301\",\n  \"country_code\": \"+92\",\n  \"otp\": \"123456\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/auth/register/verify"
+          }
+        },
+        {
+          "name": "Login",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"3409086301\",\n  \"country_code\": \"+92\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/auth/login"
+          }
+        },
+        {
+          "name": "Login Verify",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"3409086301\",\n  \"country_code\": \"+92\",\n  \"otp\": \"123456\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/auth/login/verify"
+          }
+        },
+        {
+          "name": "Me",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/auth/me"
+          }
+        },
+        {
+          "name": "Refresh",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refresh_token\": \"paste-refresh-token-here\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/auth/refresh"
+          }
+        },
+        {
+          "name": "Logout",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refresh_token\": \"paste-refresh-token-here\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/auth/logout"
+          }
+        },
+        {
+          "name": "Email Bind",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"you@example.com\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/auth/email/bind"
+          }
+        },
+        {
+          "name": "Email Verify",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"code\": \"123456\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/auth/email/verify"
+          }
+        },
+        {
+          "name": "Email Resend Code",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/auth/email/resend-code"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Profile",
+      "item": [
+        {
+          "name": "Get My Profile",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/profile/me"
+          }
+        },
+        {
+          "name": "Update My Profile",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"ahzaz\",\n  \"display_name\": \"Ahzaz\",\n  \"profile_image\": \"https://res.cloudinary.com/demo/image/upload/sample.jpg\",\n  \"gender\": \"male\",\n  \"address\": \"Karachi, Pakistan\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/profile/me"
+          }
+        },
+        {
+          "name": "Check Username Availability",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/profile/username/check?username=ahzaz"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Users",
+      "item": [
+        {
+          "name": "Search by Username",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/users/search?username=ahzaz"
+          }
+        },
+        {
+          "name": "Search by Phone Number",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/users/search?country_code=%2B92&phone_number=3001234567"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Friends",
+      "item": [
+        {
+          "name": "Send Friend Request",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"receiver_id\": \"674a00000000000000000001\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/friends/requests"
+          }
+        },
+        {
+          "name": "List Received Requests",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/friends/requests/received"
+          }
+        },
+        {
+          "name": "List Sent Requests",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/friends/requests/sent"
+          }
+        },
+        {
+          "name": "Accept Friend Request",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/friends/requests/674a00000000000000000002/accept"
+          }
+        },
+        {
+          "name": "Reject Friend Request",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/friends/requests/674a00000000000000000002/reject"
+          }
+        },
+        {
+          "name": "Cancel Friend Request",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/friends/requests/674a00000000000000000002"
+          }
+        },
+        {
+          "name": "List Friends",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/friends?limit=20&offset=0"
+          }
+        },
+        {
+          "name": "Remove Friend",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/friends/674a00000000000000000001"
+          }
+        },
+        {
+          "name": "Friendship Status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/friends/status/674a00000000000000000001"
+          }
+        }
+      ]
+    }
+  ]
+}

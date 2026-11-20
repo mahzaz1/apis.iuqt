@@ -1,0 +1,143 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"apis.iuqt/internal/config"
+	"apis.iuqt/internal/database"
+	"apis.iuqt/internal/mail"
+	authhandler "apis.iuqt/internal/modules/auth/handler"
+	"apis.iuqt/internal/modules/auth/otp"
+	authrepo "apis.iuqt/internal/modules/auth/repository"
+	authservice "apis.iuqt/internal/modules/auth/service"
+	"apis.iuqt/internal/modules/auth/token"
+	friendshandler "apis.iuqt/internal/modules/friends/handler"
+	friendsrepo "apis.iuqt/internal/modules/friends/repository"
+	friendsservice "apis.iuqt/internal/modules/friends/service"
+	"apis.iuqt/internal/modules/regions"
+	usershandler "apis.iuqt/internal/modules/users/handler"
+	usersservice "apis.iuqt/internal/modules/users/service"
+	"apis.iuqt/internal/routes"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "IUQT API failed: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	fmt.Printf("IUQT API starting (env=%s region=%s)\n", cfg.AppEnv, cfg.Region)
+
+	connectCtx, connectCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer connectCancel()
+
+	mongoDB, err := database.Connect(connectCtx, cfg)
+	if err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+	defer func() {
+		disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer disconnectCancel()
+		if err := mongoDB.Disconnect(disconnectCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "mongo disconnect error: %v\n", err)
+			return
+		}
+		fmt.Println("MongoDB disconnected")
+	}()
+
+	fmt.Printf("MongoDB connected (database=%s)\n", cfg.MongoDB)
+
+	repo := authrepo.New(mongoDB.Database)
+	friendsRepo := friendsrepo.New(mongoDB.Database)
+	indexCtx, indexCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer indexCancel()
+	if err := repo.EnsureIndexes(indexCtx); err != nil {
+		return fmt.Errorf("auth indexes: %w", err)
+	}
+	if err := friendsRepo.EnsureIndexes(indexCtx); err != nil {
+		return fmt.Errorf("friends indexes: %w", err)
+	}
+
+	otpProvider := otp.NewFixedProvider(cfg.DevPhoneOTP)
+	tokenManager := token.NewManager(token.Config{
+		AccessSecret:  cfg.JWTAccessSecret,
+		RefreshSecret: cfg.JWTRefreshSecret,
+		AccessTTL:     cfg.JWTAccessTTL,
+		RefreshTTL:    cfg.JWTRefreshTTL,
+	})
+	regionMapper := regions.NewMapper(regions.DefaultMapping(), cfg.CountryRegionMap)
+	mailer := mail.NewSMTPSender(mail.Config{
+		Host:     cfg.SMTPHost,
+		Port:     cfg.SMTPPort,
+		Username: cfg.SMTPUser,
+		Password: cfg.SMTPPassword,
+		From:     cfg.EmailFrom,
+	})
+	if mailer.Configured() {
+		fmt.Println("Email SMTP configured")
+	} else {
+		fmt.Printf("Email SMTP not fully configured (missing: %v)\n", mailer.MissingEnv())
+	}
+	svc := authservice.New(repo, otpProvider, tokenManager, regionMapper, mailer, authservice.EmailLimits{
+		CodeTTL:        cfg.EmailCodeTTL,
+		MaxAttempts:    cfg.EmailCodeMaxAttempts,
+		ResendMax:      cfg.EmailResendMax,
+		ResendCooldown: cfg.EmailResendCooldown,
+		LogCodes:       cfg.AppEnv == "development",
+	})
+	authHTTP := authhandler.New(svc, tokenManager)
+	usersSvc := usersservice.New(repo)
+	usersHTTP := usershandler.New(usersSvc, tokenManager)
+	friendsSvc := friendsservice.New(friendsRepo, repo)
+	friendsHTTP := friendshandler.New(friendsSvc, tokenManager)
+
+	mux := http.NewServeMux()
+	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP)
+
+	server := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("HTTP listening on %s\n", cfg.HTTPAddr)
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		fmt.Println("Shutting down...")
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutdownCancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("http shutdown: %w", err)
+		}
+		return nil
+	case err := <-errCh:
+		if err != nil {
+			return fmt.Errorf("http server: %w", err)
+		}
+		return nil
+	}
+}

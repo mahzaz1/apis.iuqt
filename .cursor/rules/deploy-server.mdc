@@ -1,0 +1,19 @@
+---
+description: When user says deploy, build Linux binary and follow SERVER_DEPLOY_GUIDE
+alwaysApply: true
+---
+
+# Deploy
+
+When the user asks to **deploy**, **redeploy**, or **ship to server**:
+
+1. Read and follow `docs/SERVER_DEPLOY_GUIDE.md` (source of truth for host, PEM, domain, paths, Nginx, systemd).
+2. **Analyze first, install minimally**: check what is already on the server and what the current API actually needs at runtime. Install **only the missing required** pieces. Do **not** install heavy or unused stacks (Go, Docker, Redis, NATS, local Mongo, Node, fail2ban, etc.) unless the running app needs them or the user asks.
+3. **Deploy as-is (same as local)**: ship the project with the **same local `.env` and app config** — do not change `APP_ENV`, JWT secrets, OTP, Mongo, SMTP, or any other values for “production”. Only server infra (binary path, systemd, Nginx/TLS) differs.
+4. Always **delete the old binary, then build a fresh one** locally:
+   `rm -f ./api && GOOS=linux GOARCH=amd64 go build -o api ./cmd/api`
+5. On the server: **stop `iuqt-api`, delete old `/opt/iuqt/api/api`, install the new binary, sync local `.env` as-is, start** (per the guide). Never leave a stale binary running.
+6. First deploy gaps only: Nginx + Certbot (for domain/HTTPS), `/opt/iuqt/api`, systemd, Nginx site for `iuqt.novainpk.com`; TLS only after DNS A → `43.163.95.135`. Prefer binary deploy — no Go on server unless asked.
+7. SSH with `docs/iuqq_server1_bytencent.pem` (repo-relative). Never commit the `./api` binary, PEM, `.env`, or secrets (`/api` is gitignored). Do not invent DNS — verify with `dig` before claiming HTTPS works.
+8. After deploy, verify service status and report the public URL / blockers briefly.
+9. When deploy is done and verified, **delete the local build**: `rm -f ./api` (keep it off disk and out of git).

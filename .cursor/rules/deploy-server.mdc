@@ -5,7 +5,14 @@ alwaysApply: true
 
 # Deploy
 
-When the user asks to **deploy**, **redeploy**, or **ship to server**:
+## Permission (critical)
+
+- **Do not deploy** to the server unless the user **explicitly** asks to deploy / redeploy / ship to server.
+- Normal code or config changes stay **local only**. Finishing a feature does **not** mean deploy.
+- If unsure whether they want a deploy, **ask**: “Should I deploy this to the server?” — then wait for yes.
+- Never deploy “while we’re at it” after unrelated edits.
+
+## When the user explicitly says deploy
 
 1. Read and follow `docs/SERVER_DEPLOY_GUIDE.md` (source of truth for host, PEM, domain, paths, Nginx, systemd).
 2. **Analyze first, install minimally**: check what is already on the server and what the current API actually needs at runtime. Install **only the missing required** pieces. Do **not** install heavy or unused stacks (Go, Docker, Redis, NATS, local Mongo, Node, fail2ban, etc.) unless the running app needs them or the user asks.

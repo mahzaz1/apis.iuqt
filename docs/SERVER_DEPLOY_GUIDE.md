@@ -1,6 +1,8 @@
 # IUQT API — Server Deploy Guide
 
-Canonical deploy instructions for this project. When the user says **deploy**, follow this file end-to-end (or the delta needed for a redeploy).
+Canonical deploy instructions for this project. When the user **explicitly** says **deploy**, follow this file end-to-end (or the delta needed for a redeploy).
+
+**Do not deploy** after ordinary code changes. Only deploy when asked. If unclear, ask first: “Should I deploy this to the server?”
 
 ---
 
@@ -285,6 +287,7 @@ When user says **deploy**:
 
 Do **not**:
 
+- Deploy unless the user explicitly asked (code changes ≠ permission to deploy)
 - Install unnecessary or heavy packages (Go, Docker, Redis, NATS, local Mongo, Node, etc.) unless required
 - Rewrite `.env` for “production” or change local-equivalent config on the server
 - Commit the `./api` binary (or any build artifact) to git

@@ -59,7 +59,7 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("COUNTRY_REGION_MAP: %w", err)
 	}
 
-	accessTTL, err := parseDuration(getEnv("JWT_ACCESS_TTL", "15m"))
+	accessTTL, err := parseDuration(getEnv("JWT_ACCESS_TTL", "60m"))
 	if err != nil {
 		return nil, fmt.Errorf("JWT_ACCESS_TTL: %w", err)
 	}

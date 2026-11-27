@@ -1,0 +1,147 @@
+package websocket
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+// Event type values for the local WebSocket chat protocol.
+const (
+	EventConnectionReady  = "connection.ready"
+	EventMessageSend      = "message.send"
+	EventMessageSent      = "message.sent"
+	EventMessageNew       = "message.new"
+	EventMessageDelivered = "message.delivered"
+	EventMessageRead      = "message.read"
+	EventPresenceUpdate   = "presence.update"
+	EventError            = "error"
+)
+
+// PresenceUpdateData is pushed to friends when a user goes online/offline.
+type PresenceUpdateData struct {
+	UserID     string  `json:"user_id"`
+	Online     bool    `json:"online"`
+	LastSeenAt *string `json:"last_seen_at"` // RFC3339; null while online
+}
+
+// ConnectionReadyData is sent once after a successful WebSocket upgrade/register.
+type ConnectionReadyData struct {
+	ConnectionID string   `json:"connection_id"`
+	UserID       string   `json:"user_id"`
+	ServerTime   string   `json:"server_time"`
+	Sync         SyncHint `json:"sync"`
+}
+
+// SyncHint tells clients how to catch up after reconnect without a second history API.
+type SyncHint struct {
+	// HistoryPath is the HTTP API used to fetch missed messages per conversation.
+	HistoryPath string `json:"history_path"`
+	// ConversationsPath lists conversations the client should sync.
+	ConversationsPath string `json:"conversations_path"`
+	// UseCursor tells clients to pass their last processed message cursor as ?cursor=.
+	UseCursor bool `json:"use_cursor"`
+	// DedupeBy explains how to merge history pages with live message.new events.
+	DedupeBy string `json:"dedupe_by"`
+}
+
+// Envelope is the top-level WebSocket JSON event.
+type Envelope struct {
+	Type  string          `json:"type"`
+	Data  json.RawMessage `json:"data,omitempty"`
+	Error *ErrorPayload   `json:"error,omitempty"`
+}
+
+// MessageSendData is the client payload for message.send.
+type MessageSendData struct {
+	ConversationID string `json:"conversation_id"`
+	Content        string `json:"content"`
+}
+
+// MessageReadData is the client payload for message.read.
+type MessageReadData struct {
+	ConversationID string   `json:"conversation_id"`
+	MessageIDs     []string `json:"message_ids"`
+}
+
+// ErrorPayload describes a WebSocket protocol or business error.
+type ErrorPayload struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// EncodeEnvelope marshals an event envelope to JSON bytes.
+func EncodeEnvelope(env Envelope) ([]byte, error) {
+	data, err := json.Marshal(env)
+	if err != nil {
+		return nil, fmt.Errorf("encode envelope: %w", err)
+	}
+	return data, nil
+}
+
+// DecodeEnvelope parses a client event envelope.
+func DecodeEnvelope(raw []byte) (*Envelope, error) {
+	var env Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("invalid JSON event")
+	}
+	if env.Type == "" {
+		return nil, fmt.Errorf("event type is required")
+	}
+	return &env, nil
+}
+
+// DecodeMessageSendData parses message.send data.
+func DecodeMessageSendData(raw json.RawMessage) (*MessageSendData, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("event data is required")
+	}
+	var data MessageSendData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, fmt.Errorf("invalid message.send data")
+	}
+	if data.ConversationID == "" {
+		return nil, fmt.Errorf("conversation_id is required")
+	}
+	return &data, nil
+}
+
+// DecodeMessageReadData parses message.read data.
+func DecodeMessageReadData(raw json.RawMessage) (*MessageReadData, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("event data is required")
+	}
+	var data MessageReadData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, fmt.Errorf("invalid message.read data")
+	}
+	if data.ConversationID == "" {
+		return nil, fmt.Errorf("conversation_id is required")
+	}
+	if len(data.MessageIDs) == 0 {
+		return nil, fmt.Errorf("message_ids is required")
+	}
+	return &data, nil
+}
+
+// NewErrorEnvelope builds an error event for the client.
+func NewErrorEnvelope(code, message string) Envelope {
+	return Envelope{
+		Type: EventError,
+		Error: &ErrorPayload{
+			Code:    code,
+			Message: message,
+		},
+	}
+}
+
+// NewDataEnvelope builds a typed event with a JSON data payload.
+func NewDataEnvelope(eventType string, data any) (Envelope, error) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return Envelope{}, fmt.Errorf("encode event data: %w", err)
+	}
+	return Envelope{
+		Type: eventType,
+		Data: raw,
+	}, nil
+}

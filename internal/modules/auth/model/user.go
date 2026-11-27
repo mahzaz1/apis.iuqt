@@ -26,6 +26,10 @@ type User struct {
 	Gender       string `bson:"gender,omitempty" json:"gender,omitempty"`
 	Address      string `bson:"address,omitempty" json:"address,omitempty"`
 
+	// LastSeenAt is set when the user goes fully offline (no active WebSocket).
+	// Null/omitted while online or if they have never connected.
+	LastSeenAt *time.Time `bson:"last_seen_at,omitempty" json:"last_seen_at,omitempty"`
+
 	CreatedAt time.Time `bson:"created_at" json:"created_at"`
 	UpdatedAt time.Time `bson:"updated_at" json:"updated_at"`
 }

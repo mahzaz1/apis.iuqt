@@ -4,13 +4,20 @@ import (
 	"net/http"
 
 	authhandler "apis.iuqt/internal/modules/auth/handler"
+	chathandler "apis.iuqt/internal/modules/chat/handler"
 	friendshandler "apis.iuqt/internal/modules/friends/handler"
 	usershandler "apis.iuqt/internal/modules/users/handler"
 	"apis.iuqt/pkg/utils"
 )
 
 // Register mounts top-level HTTP routes.
-func Register(mux *http.ServeMux, auth *authhandler.Handler, users *usershandler.Handler, friends *friendshandler.Handler) {
+func Register(
+	mux *http.ServeMux,
+	auth *authhandler.Handler,
+	users *usershandler.Handler,
+	friends *friendshandler.Handler,
+	chat *chathandler.Handler,
+) {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		utils.JSON(w, http.StatusOK, map[string]string{
 			"message": "server is running",
@@ -25,5 +32,8 @@ func Register(mux *http.ServeMux, auth *authhandler.Handler, users *usershandler
 	}
 	if friends != nil {
 		friends.RegisterRoutes(mux)
+	}
+	if chat != nil {
+		chat.RegisterRoutes(mux)
 	}
 }

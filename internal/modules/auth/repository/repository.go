@@ -211,6 +211,22 @@ func (r *Repository) FindByUsername(ctx context.Context, username string) (*mode
 	return &user, nil
 }
 
+// SetLastSeenAt stores when the user last went offline (WhatsApp-style last seen).
+func (r *Repository) SetLastSeenAt(ctx context.Context, userID bson.ObjectID, at time.Time) error {
+	now := time.Now().UTC()
+	seen := at.UTC()
+	_, err := r.users.UpdateOne(ctx, bson.M{"_id": userID}, bson.M{
+		"$set": bson.M{
+			"last_seen_at": seen,
+			"updated_at":   now,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("set last_seen_at: %w", err)
+	}
+	return nil
+}
+
 // UpdateProfileFields applies a partial profile update to the user document.
 // setFields are written with $set; unsetFields are removed with $unset.
 func (r *Repository) UpdateProfileFields(ctx context.Context, userID bson.ObjectID, setFields bson.M, unsetFields bson.M) error {

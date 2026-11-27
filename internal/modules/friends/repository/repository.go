@@ -159,6 +159,55 @@ func (r *Repository) AreFriends(ctx context.Context, userA, userB bson.ObjectID)
 	return fs != nil, nil
 }
 
+// FriendIDsAmong returns the subset of otherIDs that currently share a friendship with userID.
+// One query for the whole set — used by chat list to attach can_message without N round-trips.
+func (r *Repository) FriendIDsAmong(ctx context.Context, userID bson.ObjectID, otherIDs []bson.ObjectID) (map[string]bool, error) {
+	out := make(map[string]bool, len(otherIDs))
+	if len(otherIDs) == 0 {
+		return out, nil
+	}
+
+	seen := make(map[string]struct{}, len(otherIDs))
+	pairs := make([]bson.M, 0, len(otherIDs))
+	for _, other := range otherIDs {
+		if other == userID {
+			continue
+		}
+		key := other.Hex()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		low, high := model.OrderedUserPair(userID, other)
+		pairs = append(pairs, bson.M{"user_low": low, "user_high": high})
+	}
+	if len(pairs) == 0 {
+		return out, nil
+	}
+
+	cursor, err := r.friends.Find(ctx, bson.M{"$or": pairs})
+	if err != nil {
+		return nil, fmt.Errorf("find friendships among: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	for cursor.Next(ctx) {
+		var fs model.Friendship
+		if err := cursor.Decode(&fs); err != nil {
+			return nil, fmt.Errorf("decode friendship: %w", err)
+		}
+		friendID := fs.UserHigh
+		if fs.UserLow != userID {
+			friendID = fs.UserLow
+		}
+		out[friendID.Hex()] = true
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate friendships among: %w", err)
+	}
+	return out, nil
+}
+
 // FindFriendship returns the friendship document for the user pair, if any.
 func (r *Repository) FindFriendship(ctx context.Context, userA, userB bson.ObjectID) (*model.Friendship, error) {
 	low, high := model.OrderedUserPair(userA, userB)
@@ -283,6 +332,37 @@ func (r *Repository) RemoveFriendship(ctx context.Context, userA, userB bson.Obj
 		}
 		return nil
 	})
+}
+
+// ListFriendUserIDs returns every user ID currently friends with userID.
+func (r *Repository) ListFriendUserIDs(ctx context.Context, userID bson.ObjectID) ([]bson.ObjectID, error) {
+	cursor, err := r.friends.Find(ctx, bson.M{
+		"$or": []bson.M{
+			{"user_low": userID},
+			{"user_high": userID},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list friend user ids: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	out := make([]bson.ObjectID, 0)
+	for cursor.Next(ctx) {
+		var fs model.Friendship
+		if err := cursor.Decode(&fs); err != nil {
+			return nil, fmt.Errorf("decode friendship: %w", err)
+		}
+		friendID := fs.UserHigh
+		if fs.UserLow != userID {
+			friendID = fs.UserLow
+		}
+		out = append(out, friendID)
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate friend user ids: %w", err)
+	}
+	return out, nil
 }
 
 // ListFriendships returns friendships involving the user, newest first, with pagination.

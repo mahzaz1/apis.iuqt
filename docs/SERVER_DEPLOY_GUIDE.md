@@ -54,7 +54,8 @@ Before installing **anything** on the server:
 | Go toolchain | **No** | Build on Mac, upload binary |
 | Docker / containerd | **No** | Not used for this deploy |
 | Local MongoDB | **No** | Atlas remote |
-| Redis / NATS | **No** (until app uses them at startup) | Not required by current `cmd/api` |
+| Redis (`redis-server`) | **Yes** (presence / online status) | `.env` `REDIS_ADDR=localhost:6379`; API starts without it but online/last-seen across reconnects needs Redis |
+| NATS | **No** | Not used by current `cmd/api` |
 | Node / npm / fail2ban / build-essential | **No** | Unnecessary / heavier than needed |
 
 If something is not in the “Yes” rows above, **do not install it** unless the user explicitly asks or the running app starts requiring it.
@@ -105,7 +106,9 @@ sudo apt-get install -y nginx certbot python3-certbot-nginx
 # curl/ufw: install only if missing — prefer not reinstalling
 ```
 
-Do **not** install Go, Docker, Redis, NATS, MongoDB, Node, or fail2ban as part of a normal deploy.
+Install **Redis** if missing (`sudo apt-get install -y redis-server` + enable/start) — required for presence.
+
+Do **not** install Go, Docker, NATS, MongoDB, Node, or fail2ban as part of a normal deploy.
 
 ### 4.2 App directory
 
@@ -173,6 +176,10 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        # WebSocket (chat)
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
     }
 }
 ```

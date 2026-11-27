@@ -1,0 +1,392 @@
+package websocket
+
+import (
+	"context"
+	"errors"
+	"log"
+	"sync"
+	"time"
+
+	"apis.iuqt/internal/modules/chat/service"
+
+	"github.com/gorilla/websocket"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+const (
+	writeWait      = 10 * time.Second
+	pongWait       = 60 * time.Second
+	pingPeriod     = (pongWait * 9) / 10
+	maxMessageSize = 64 << 10
+	sendBufferSize = 64
+	// recentNewLimit bounds per-connection message.new dedupe memory.
+	recentNewLimit = 256
+)
+
+// ChatService is the chat business API used by WebSocket handlers.
+type ChatService interface {
+	SendTextMessage(ctx context.Context, in service.SendTextInput) (*service.MessageResponse, error)
+	MarkMessageDelivered(ctx context.Context, messageID string) (*service.DeliveredReceipt, error)
+	MarkMessagesRead(ctx context.Context, in service.MarkReadInput) (*service.ReadReceipt, error)
+	BuildMessageNewPayload(ctx context.Context, msg *service.MessageResponse) (*service.MessageNewPayload, error)
+}
+
+// Client is one authenticated WebSocket connection.
+// Each reconnect creates a new Client with a new Connection ID; Unregister only
+// removes this instance and never other devices for the same user.
+type Client struct {
+	ID     string
+	UserID bson.ObjectID
+
+	hub  *Hub
+	chat ChatService
+	conn *websocket.Conn
+	send chan []byte
+	done chan struct{}
+
+	closeOnce sync.Once
+
+	recentMu  sync.Mutex
+	recentNew map[string]struct{}
+	recentOrd []string
+}
+
+// NewClient creates a client bound to a hub and underlying connection.
+func NewClient(hub *Hub, chat ChatService, userID bson.ObjectID, conn *websocket.Conn) *Client {
+	return &Client{
+		ID:        bson.NewObjectID().Hex(),
+		UserID:    userID,
+		hub:       hub,
+		chat:      chat,
+		conn:      conn,
+		send:      make(chan []byte, sendBufferSize),
+		done:      make(chan struct{}),
+		recentNew: make(map[string]struct{}),
+	}
+}
+
+// TrySend enqueues a payload without blocking. Returns false if the client is
+// closed or the buffer is full.
+func (c *Client) TrySend(payload []byte) bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	select {
+	case c.send <- payload:
+		return true
+	case <-c.done:
+		return false
+	default:
+		return false
+	}
+}
+
+// TrySendMessageNew delivers a message.new payload once per message ID on this
+// connection. Returns false if already delivered here, closed, or buffer full.
+func (c *Client) TrySendMessageNew(messageID string, payload []byte) bool {
+	if c == nil || messageID == "" {
+		return false
+	}
+	if !c.markRecentNew(messageID) {
+		return false
+	}
+	if c.TrySend(payload) {
+		return true
+	}
+	// Roll back dedupe marker if enqueue failed so a later retry can succeed.
+	c.unmarkRecentNew(messageID)
+	return false
+}
+
+func (c *Client) markRecentNew(messageID string) bool {
+	c.recentMu.Lock()
+	defer c.recentMu.Unlock()
+	if _, exists := c.recentNew[messageID]; exists {
+		return false
+	}
+	c.recentNew[messageID] = struct{}{}
+	c.recentOrd = append(c.recentOrd, messageID)
+	for len(c.recentOrd) > recentNewLimit {
+		old := c.recentOrd[0]
+		c.recentOrd = c.recentOrd[1:]
+		delete(c.recentNew, old)
+	}
+	return true
+}
+
+func (c *Client) unmarkRecentNew(messageID string) {
+	c.recentMu.Lock()
+	defer c.recentMu.Unlock()
+	delete(c.recentNew, messageID)
+	for i, id := range c.recentOrd {
+		if id == messageID {
+			c.recentOrd = append(c.recentOrd[:i], c.recentOrd[i+1:]...)
+			break
+		}
+	}
+}
+
+// Close marks the client closed and closes the underlying socket.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		close(c.done)
+		if c.conn != nil {
+			_ = c.conn.Close()
+		}
+	})
+}
+
+// Start registers the client, emits connection.ready, and runs pumps until disconnect.
+func (c *Client) Start() {
+	c.hub.Register(c)
+	go c.writePump()
+	c.sendConnectionReady()
+	c.readPump()
+}
+
+func (c *Client) sendConnectionReady() {
+	data := ConnectionReadyData{
+		ConnectionID: c.ID,
+		UserID:       c.UserID.Hex(),
+		ServerTime:   time.Now().UTC().Format(time.RFC3339Nano),
+		Sync: SyncHint{
+			HistoryPath:       "/api/v1/chat/conversations/{conversation_id}/messages",
+			ConversationsPath: "/api/v1/chat/conversations",
+			UseCursor:         true,
+			DedupeBy:          "message_id",
+		},
+	}
+	env, err := NewDataEnvelope(EventConnectionReady, data)
+	if err != nil {
+		return
+	}
+	payload, err := EncodeEnvelope(env)
+	if err != nil {
+		return
+	}
+	_ = c.TrySend(payload)
+}
+
+func (c *Client) readPump() {
+	defer func() {
+		c.hub.Unregister(c)
+		c.Close()
+	}()
+
+	c.conn.SetReadLimit(maxMessageSize)
+	_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	c.conn.SetPongHandler(func(string) error {
+		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+
+	for {
+		_, payload, err := c.conn.ReadMessage()
+		if err != nil {
+			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure, websocket.CloseNoStatusReceived) {
+				log.Printf("websocket read error user=%s conn=%s: %v", c.UserID.Hex(), c.ID, err)
+			}
+			return
+		}
+		c.handleIncoming(payload)
+	}
+}
+
+func (c *Client) writePump() {
+	heartbeat := pingPeriod
+	if c.hub != nil {
+		heartbeat = c.hub.Heartbeat()
+	}
+	ticker := time.NewTicker(heartbeat)
+	defer func() {
+		ticker.Stop()
+		// Only this connection is cleaned up; sibling devices stay registered.
+		c.hub.Unregister(c)
+		c.Close()
+	}()
+
+	for {
+		select {
+		case <-c.done:
+			return
+		case message := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.TextMessage, message); err != nil {
+				return
+			}
+		case <-ticker.C:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+			// Refresh distributed presence using the existing heartbeat cadence.
+			c.hub.RefreshPresence(c)
+		}
+	}
+}
+
+func (c *Client) handleIncoming(payload []byte) {
+	env, err := DecodeEnvelope(payload)
+	if err != nil {
+		c.sendError("invalid_event", err.Error())
+		return
+	}
+
+	switch env.Type {
+	case EventMessageSend:
+		c.handleMessageSend(env.Data)
+	case EventMessageRead:
+		c.handleMessageRead(env.Data)
+	default:
+		c.sendError("unsupported_event", "unsupported event type")
+	}
+}
+
+func (c *Client) handleMessageSend(raw []byte) {
+	data, err := DecodeMessageSendData(raw)
+	if err != nil {
+		c.sendError("invalid_payload", err.Error())
+		return
+	}
+
+	msg, err := c.chat.SendTextMessage(context.Background(), service.SendTextInput{
+		SenderID:       c.UserID,
+		ConversationID: data.ConversationID,
+		Content:        data.Content,
+	})
+	if err != nil {
+		c.sendError(mapServiceErrorCode(err), err.Error())
+		return
+	}
+
+	sentEnv, err := NewDataEnvelope(EventMessageSent, msg)
+	if err != nil {
+		c.sendError("internal_error", "failed to encode message.sent")
+		return
+	}
+	if payload, err := EncodeEnvelope(sentEnv); err == nil {
+		_ = c.TrySend(payload)
+	}
+
+	newPayload, err := c.chat.BuildMessageNewPayload(context.Background(), msg)
+	if err != nil {
+		return
+	}
+	newEnv, err := NewDataEnvelope(EventMessageNew, newPayload)
+	if err != nil {
+		return
+	}
+	payload, err := EncodeEnvelope(newEnv)
+	if err != nil {
+		return
+	}
+
+	receiverID, err := bson.ObjectIDFromHex(msg.ReceiverID)
+	if err != nil {
+		return
+	}
+
+	// Offline receivers get zero deliveries; history sync will catch these up.
+	// Reconnect alone never marks old messages delivered.
+	deliveredCount := c.hub.SendMessageNewToUser(receiverID, msg.ID, payload)
+	if deliveredCount == 0 {
+		return
+	}
+
+	receipt, err := c.chat.MarkMessageDelivered(context.Background(), msg.ID)
+	if err != nil || receipt == nil || !receipt.Changed {
+		return
+	}
+
+	deliveredEnv, err := NewDataEnvelope(EventMessageDelivered, map[string]any{
+		"conversation_id": receipt.ConversationID,
+		"message_id":      receipt.MessageID,
+		"delivered_at":    receipt.DeliveredAt,
+	})
+	if err != nil {
+		return
+	}
+	deliveredPayload, err := EncodeEnvelope(deliveredEnv)
+	if err != nil {
+		return
+	}
+	senderID, err := bson.ObjectIDFromHex(receipt.SenderID)
+	if err != nil {
+		return
+	}
+	_ = c.hub.SendToUser(senderID, deliveredPayload)
+}
+
+func (c *Client) handleMessageRead(raw []byte) {
+	data, err := DecodeMessageReadData(raw)
+	if err != nil {
+		c.sendError("invalid_payload", err.Error())
+		return
+	}
+
+	receipt, err := c.chat.MarkMessagesRead(context.Background(), service.MarkReadInput{
+		ReaderID:       c.UserID,
+		ConversationID: data.ConversationID,
+		MessageIDs:     data.MessageIDs,
+	})
+	if err != nil {
+		c.sendError(mapServiceErrorCode(err), err.Error())
+		return
+	}
+	if receipt == nil || len(receipt.MessageIDs) == 0 {
+		// Duplicate/already-read events are safe no-ops.
+		return
+	}
+
+	readData := map[string]any{
+		"conversation_id": receipt.ConversationID,
+		"message_ids":     receipt.MessageIDs,
+		"read_at":         receipt.ReadAt,
+		"unread_count":    receipt.UnreadCount,
+	}
+	readEnv, err := NewDataEnvelope(EventMessageRead, readData)
+	if err != nil {
+		return
+	}
+	payload, err := EncodeEnvelope(readEnv)
+	if err != nil {
+		return
+	}
+
+	if senderID, err := bson.ObjectIDFromHex(receipt.SenderID); err == nil {
+		_ = c.hub.SendToUser(senderID, payload)
+	}
+	_ = c.TrySend(payload)
+}
+
+func (c *Client) sendError(code, message string) {
+	payload, err := EncodeEnvelope(NewErrorEnvelope(code, message))
+	if err != nil {
+		return
+	}
+	_ = c.TrySend(payload)
+}
+
+func mapServiceErrorCode(err error) string {
+	switch {
+	case errors.Is(err, service.ErrInvalidInput),
+		errors.Is(err, service.ErrSelfConversation):
+		return "invalid_input"
+	case errors.Is(err, service.ErrConversationNotFound),
+		errors.Is(err, service.ErrUserNotFound),
+		errors.Is(err, service.ErrMessageNotFound):
+		return "not_found"
+	case errors.Is(err, service.ErrForbidden),
+		errors.Is(err, service.ErrNotFriends):
+		return "forbidden"
+	default:
+		return "internal_error"
+	}
+}

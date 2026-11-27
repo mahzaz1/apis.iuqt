@@ -24,6 +24,16 @@ type Config struct {
 
 	RedisAddr string
 
+	// ServerInstanceID identifies this process in distributed presence records.
+	// Generated at startup when SERVER_INSTANCE_ID is empty.
+	ServerInstanceID string
+
+	// PresenceTTL is the Redis TTL for each WebSocket connection presence key.
+	PresenceTTL time.Duration
+	// PresenceHeartbeat is how often local connections refresh Redis presence
+	// (aligned with WebSocket ping cadence).
+	PresenceHeartbeat time.Duration
+
 	NATSURL string
 
 	JWTAccessSecret  string
@@ -85,6 +95,15 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("EMAIL_RESEND_MAX: %w", err)
 	}
 
+	presenceTTL, err := parseDuration(getEnv("PRESENCE_TTL", "90s"))
+	if err != nil {
+		return nil, fmt.Errorf("PRESENCE_TTL: %w", err)
+	}
+	presenceHeartbeat, err := parseDuration(getEnv("PRESENCE_HEARTBEAT", "45s"))
+	if err != nil {
+		return nil, fmt.Errorf("PRESENCE_HEARTBEAT: %w", err)
+	}
+
 	smtpUser := firstNonEmpty(os.Getenv("SMTP_USER"), os.Getenv("GMAIL_USER"))
 	smtpPassword := firstNonEmpty(os.Getenv("SMTP_PASSWORD"), os.Getenv("GMAIL_APP_PASSWORD"))
 	emailFrom := firstNonEmpty(os.Getenv("EMAIL_FROM"), smtpUser)
@@ -98,6 +117,10 @@ func Load() (*Config, error) {
 		MongoDB:  getEnv("MONGO_DB", "iuqt"),
 
 		RedisAddr: getEnv("REDIS_ADDR", "localhost:6379"),
+
+		ServerInstanceID:  strings.TrimSpace(os.Getenv("SERVER_INSTANCE_ID")),
+		PresenceTTL:       presenceTTL,
+		PresenceHeartbeat: presenceHeartbeat,
 
 		NATSURL: getEnv("NATS_URL", "nats://localhost:4222"),
 
@@ -156,6 +179,15 @@ func Load() (*Config, error) {
 	}
 	if cfg.EmailResendCooldown < 0 {
 		return nil, fmt.Errorf("EMAIL_RESEND_COOLDOWN must not be negative")
+	}
+	if cfg.PresenceTTL <= 0 {
+		return nil, fmt.Errorf("PRESENCE_TTL must be positive")
+	}
+	if cfg.PresenceHeartbeat <= 0 {
+		return nil, fmt.Errorf("PRESENCE_HEARTBEAT must be positive")
+	}
+	if cfg.PresenceHeartbeat >= cfg.PresenceTTL {
+		return nil, fmt.Errorf("PRESENCE_HEARTBEAT must be less than PRESENCE_TTL")
 	}
 
 	return cfg, nil

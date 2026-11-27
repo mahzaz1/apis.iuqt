@@ -9,21 +9,30 @@ import (
 	"syscall"
 	"time"
 
+	"apis.iuqt/internal/cache"
 	"apis.iuqt/internal/config"
 	"apis.iuqt/internal/database"
 	"apis.iuqt/internal/mail"
+	"apis.iuqt/internal/middleware"
 	authhandler "apis.iuqt/internal/modules/auth/handler"
 	"apis.iuqt/internal/modules/auth/otp"
 	authrepo "apis.iuqt/internal/modules/auth/repository"
 	authservice "apis.iuqt/internal/modules/auth/service"
 	"apis.iuqt/internal/modules/auth/token"
+	chathandler "apis.iuqt/internal/modules/chat/handler"
+	chatrepo "apis.iuqt/internal/modules/chat/repository"
+	chatservice "apis.iuqt/internal/modules/chat/service"
 	friendshandler "apis.iuqt/internal/modules/friends/handler"
 	friendsrepo "apis.iuqt/internal/modules/friends/repository"
 	friendsservice "apis.iuqt/internal/modules/friends/service"
 	"apis.iuqt/internal/modules/regions"
+	"apis.iuqt/internal/presence"
 	usershandler "apis.iuqt/internal/modules/users/handler"
 	usersservice "apis.iuqt/internal/modules/users/service"
 	"apis.iuqt/internal/routes"
+	appws "apis.iuqt/internal/websocket"
+
+	"github.com/google/uuid"
 )
 
 func main() {
@@ -63,8 +72,29 @@ func run() error {
 
 	fmt.Printf("MongoDB connected (database=%s)\n", cfg.MongoDB)
 
+	if cfg.ServerInstanceID == "" {
+		cfg.ServerInstanceID = uuid.NewString()
+	}
+
+	var presenceTracker presence.Tracker = presence.Noop{}
+	redisClient, err := cache.Connect(connectCtx, cfg)
+	if err != nil {
+		// Presence is best-effort; local WebSocket delivery still works without Redis.
+		fmt.Printf("Redis unavailable (%v); using local-only presence\n", err)
+	} else {
+		defer func() {
+			if err := redisClient.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "redis close error: %v\n", err)
+			}
+		}()
+		presenceTracker = presence.New(redisClient.Client, presence.Config{TTL: cfg.PresenceTTL})
+		fmt.Printf("Redis connected (addr=%s instance=%s presence_ttl=%s heartbeat=%s)\n",
+			cfg.RedisAddr, cfg.ServerInstanceID, cfg.PresenceTTL, cfg.PresenceHeartbeat)
+	}
+
 	repo := authrepo.New(mongoDB.Database)
 	friendsRepo := friendsrepo.New(mongoDB.Database)
+	chatRepo := chatrepo.New(mongoDB.Database, friendsRepo)
 	indexCtx, indexCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer indexCancel()
 	if err := repo.EnsureIndexes(indexCtx); err != nil {
@@ -72,6 +102,9 @@ func run() error {
 	}
 	if err := friendsRepo.EnsureIndexes(indexCtx); err != nil {
 		return fmt.Errorf("friends indexes: %w", err)
+	}
+	if err := chatRepo.EnsureIndexes(indexCtx); err != nil {
+		return fmt.Errorf("chat indexes: %w", err)
 	}
 
 	otpProvider := otp.NewFixedProvider(cfg.DevPhoneOTP)
@@ -106,13 +139,22 @@ func run() error {
 	usersHTTP := usershandler.New(usersSvc, tokenManager)
 	friendsSvc := friendsservice.New(friendsRepo, repo)
 	friendsHTTP := friendshandler.New(friendsSvc, tokenManager)
+	chatHub := appws.NewHubWithPresence(appws.HubOptions{
+		Presence:   presenceTracker,
+		InstanceID: cfg.ServerInstanceID,
+		Heartbeat:  cfg.PresenceHeartbeat,
+	})
+	onlineStatus := &appws.OnlineStatus{Hub: chatHub, Presence: presenceTracker}
+	chatSvc := chatservice.New(chatRepo, repo, onlineStatus)
+	chatHub.SetPresenceObserver(appws.NewPresenceFanout(repo, friendsRepo, chatHub))
+	chatHTTP := chathandler.New(chatSvc, tokenManager, chatHub)
 
 	mux := http.NewServeMux()
-	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP)
+	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP, chatHTTP)
 
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           mux,
+		Handler:           middleware.CORS(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

@@ -1,0 +1,291 @@
+package websocket
+
+import (
+	"context"
+	"encoding/json"
+	"sync"
+	"testing"
+	"time"
+
+	"apis.iuqt/internal/modules/chat/service"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+type stubChat struct {
+	mu sync.Mutex
+
+	sendCalls int
+	lastSend  service.SendTextInput
+	sendResp  *service.MessageResponse
+	sendErr   error
+
+	deliverCalls int
+	deliverID    string
+	deliverResp  *service.DeliveredReceipt
+	deliverErr   error
+
+	readCalls int
+	lastRead  service.MarkReadInput
+	readResp  *service.ReadReceipt
+	readErr   error
+
+	newUnread int64
+}
+
+func (s *stubChat) SendTextMessage(ctx context.Context, in service.SendTextInput) (*service.MessageResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sendCalls++
+	s.lastSend = in
+	if s.sendErr != nil {
+		return nil, s.sendErr
+	}
+	return s.sendResp, nil
+}
+
+func (s *stubChat) MarkMessageDelivered(ctx context.Context, messageID string) (*service.DeliveredReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deliverCalls++
+	s.deliverID = messageID
+	if s.deliverErr != nil {
+		return nil, s.deliverErr
+	}
+	return s.deliverResp, nil
+}
+
+func (s *stubChat) MarkMessagesRead(ctx context.Context, in service.MarkReadInput) (*service.ReadReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readCalls++
+	s.lastRead = in
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+	return s.readResp, nil
+}
+
+func (s *stubChat) BuildMessageNewPayload(ctx context.Context, msg *service.MessageResponse) (*service.MessageNewPayload, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &service.MessageNewPayload{
+		ID:             msg.ID,
+		ConversationID: msg.ConversationID,
+		SenderID:       msg.SenderID,
+		ReceiverID:     msg.ReceiverID,
+		MessageType:    msg.MessageType,
+		Content:        msg.Content,
+		Status:         msg.Status,
+		CreatedAt:      msg.CreatedAt,
+		UpdatedAt:      msg.UpdatedAt,
+		UnreadCount:    s.newUnread,
+		Cursor:         "cursor-" + msg.ID,
+	}, nil
+}
+
+func TestHandleMessageSendIncludesUnreadCount(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	senderID := bson.NewObjectID()
+	receiverID := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	messageID := bson.NewObjectID()
+
+	sender := &Client{ID: "sender", UserID: senderID, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	receiver := &Client{ID: "receiver", UserID: receiverID, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	hub.Register(sender)
+	hub.Register(receiver)
+
+	now := time.Now().UTC()
+	stub := &stubChat{
+		sendResp: &service.MessageResponse{
+			ID: messageID.Hex(), ConversationID: conversationID.Hex(),
+			SenderID: senderID.Hex(), ReceiverID: receiverID.Hex(),
+			MessageType: "text", Content: "Hello", Status: "sent",
+			CreatedAt: now, UpdatedAt: now,
+		},
+		deliverResp: &service.DeliveredReceipt{
+			ConversationID: conversationID.Hex(),
+			MessageID:      messageID.Hex(),
+			DeliveredAt:    now,
+			SenderID:       senderID.Hex(),
+			Changed:        true,
+		},
+		newUnread: 3,
+	}
+	sender.chat = stub
+
+	raw := []byte(`{"type":"message.send","data":{"conversation_id":"` + conversationID.Hex() + `","content":"Hello"}}`)
+	sender.handleIncoming(raw)
+
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageSent)
+	newPayload := readPayload(t, receiver.send)
+	assertEnvelopeType(t, newPayload, EventMessageNew)
+	assertUnreadCount(t, newPayload, 3)
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
+}
+
+func TestHandleMessageSendOfflineReceiverStaysSent(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	senderID := bson.NewObjectID()
+	receiverID := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	messageID := bson.NewObjectID()
+
+	sender := &Client{ID: "sender", UserID: senderID, hub: hub, send: make(chan []byte, 4), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	hub.Register(sender)
+
+	stub := &stubChat{
+		sendResp: &service.MessageResponse{
+			ID: messageID.Hex(), ConversationID: conversationID.Hex(),
+			SenderID: senderID.Hex(), ReceiverID: receiverID.Hex(),
+			MessageType: "text", Content: "Hello", Status: "sent",
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		},
+		newUnread: 1,
+	}
+	sender.chat = stub
+
+	raw := []byte(`{"type":"message.send","data":{"conversation_id":"` + conversationID.Hex() + `","content":"Hello"}}`)
+	sender.handleIncoming(raw)
+
+	if stub.sendCalls != 1 {
+		t.Fatalf("message must still be saved, sendCalls=%d", stub.sendCalls)
+	}
+	if stub.deliverCalls != 0 {
+		t.Fatalf("offline receiver must not mark delivered, deliverCalls=%d", stub.deliverCalls)
+	}
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageSent)
+}
+
+func TestHandleMessageReadNotifiesSenderAndReader(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	readerID := bson.NewObjectID()
+	senderID := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	msg1 := bson.NewObjectID()
+	msg2 := bson.NewObjectID()
+
+	reader := &Client{ID: "reader", UserID: readerID, hub: hub, send: make(chan []byte, 4), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	sender := &Client{ID: "sender", UserID: senderID, hub: hub, send: make(chan []byte, 4), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	hub.Register(reader)
+	hub.Register(sender)
+
+	now := time.Now().UTC()
+	stub := &stubChat{
+		readResp: &service.ReadReceipt{
+			ConversationID: conversationID.Hex(),
+			MessageIDs:     []string{msg1.Hex(), msg2.Hex()},
+			ReadAt:         now,
+			UnreadCount:    1,
+			SenderID:       senderID.Hex(),
+			ReaderID:       readerID.Hex(),
+		},
+	}
+	reader.chat = stub
+
+	raw := []byte(`{"type":"message.read","data":{"conversation_id":"` + conversationID.Hex() + `","message_ids":["` + msg1.Hex() + `","` + msg2.Hex() + `"]}}`)
+	reader.handleIncoming(raw)
+
+	senderPayload := readPayload(t, sender.send)
+	readerPayload := readPayload(t, reader.send)
+	assertEnvelopeType(t, senderPayload, EventMessageRead)
+	assertEnvelopeType(t, readerPayload, EventMessageRead)
+	assertUnreadCount(t, readerPayload, 1)
+}
+
+func TestHandleMessageReadDuplicateIsNoop(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	readerID := bson.NewObjectID()
+	senderID := bson.NewObjectID()
+	reader := &Client{ID: "reader", UserID: readerID, hub: hub, send: make(chan []byte, 2), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	sender := &Client{ID: "sender", UserID: senderID, hub: hub, send: make(chan []byte, 2), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	hub.Register(reader)
+	hub.Register(sender)
+
+	stub := &stubChat{
+		readResp: &service.ReadReceipt{
+			ConversationID: bson.NewObjectID().Hex(),
+			MessageIDs:     nil,
+			ReadAt:         time.Now().UTC(),
+			SenderID:       senderID.Hex(),
+			ReaderID:       readerID.Hex(),
+		},
+	}
+	reader.chat = stub
+
+	raw := []byte(`{"type":"message.read","data":{"conversation_id":"` + bson.NewObjectID().Hex() + `","message_ids":["` + bson.NewObjectID().Hex() + `"]}}`)
+	reader.handleIncoming(raw)
+
+	select {
+	case payload := <-sender.send:
+		t.Fatalf("duplicate read should not notify sender, got %s", payload)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestHandleMessageSendValidationError(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	sender := &Client{
+		ID: "sender", UserID: bson.NewObjectID(), hub: hub,
+		chat: &stubChat{sendErr: service.ErrInvalidInput},
+		send: make(chan []byte, 2), done: make(chan struct{}), recentNew: map[string]struct{}{},
+	}
+	hub.Register(sender)
+
+	sender.handleIncoming([]byte(`{"type":"message.send","data":{"conversation_id":"bad","content":""}}`))
+	payload := readPayload(t, sender.send)
+	env, err := DecodeEnvelope(payload)
+	if err != nil || env.Type != EventError || env.Error == nil {
+		t.Fatalf("expected error envelope, got %+v err=%v", env, err)
+	}
+}
+
+func readPayload(t *testing.T, ch <-chan []byte) []byte {
+	t.Helper()
+	select {
+	case payload := <-ch:
+		return payload
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for websocket payload")
+		return nil
+	}
+}
+
+func assertEnvelopeType(t *testing.T, payload []byte, want string) {
+	t.Helper()
+	var env Envelope
+	if err := json.Unmarshal(payload, &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if env.Type != want {
+		t.Fatalf("expected type %s, got %s", want, env.Type)
+	}
+}
+
+func assertUnreadCount(t *testing.T, payload []byte, want int64) {
+	t.Helper()
+	var env Envelope
+	if err := json.Unmarshal(payload, &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var data struct {
+		UnreadCount int64 `json:"unread_count"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		t.Fatalf("unmarshal data: %v", err)
+	}
+	if data.UnreadCount != want {
+		t.Fatalf("expected unread_count=%d, got %d", want, data.UnreadCount)
+	}
+}

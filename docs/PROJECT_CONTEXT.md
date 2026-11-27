@@ -239,6 +239,10 @@ Database design should cover:
 - Media metadata and ownership information.
 
 Redis will be used for caching, presence and temporary data.
+Distributed WebSocket presence uses namespaced Redis keys with per-connection TTL
+(`iuqt:presence:conn:{user_id}:{connection_id}` and `iuqt:presence:user:{user_id}`).
+Presence tracks online connections across instances; it does not deliver chat messages
+across servers (NATS JetStream will handle that later).
 
 NATS JetStream will be used for regional events and cross-region communication.
 

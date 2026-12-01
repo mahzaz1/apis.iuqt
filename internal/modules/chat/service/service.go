@@ -14,6 +14,7 @@ import (
 	authrepo "apis.iuqt/internal/modules/auth/repository"
 	"apis.iuqt/internal/modules/chat/model"
 	chatrepo "apis.iuqt/internal/modules/chat/repository"
+	mediamodel "apis.iuqt/internal/modules/media/model"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -26,6 +27,8 @@ const (
 	maxMessagesLimit          = int64(100)
 	maxReadMessageIDs         = 100
 	messageCursorSeparator    = "|"
+	// maxAudioDurationSeconds caps optional voice-note duration metadata.
+	maxAudioDurationSeconds = 600
 )
 
 var (
@@ -43,6 +46,8 @@ var (
 	ErrForbidden = errors.New("forbidden")
 	// ErrMessageNotFound is returned when one or more messages cannot be found.
 	ErrMessageNotFound = errors.New("message not found")
+	// ErrMediaNotFound is returned when referenced upload metadata cannot be found.
+	ErrMediaNotFound = errors.New("media not found")
 )
 
 // OnlineChecker reports which users currently have an active connection.
@@ -50,16 +55,46 @@ type OnlineChecker interface {
 	AreOnline(ctx context.Context, userIDs []bson.ObjectID) map[string]bool
 }
 
-// Service holds chat business logic.
-type Service struct {
-	chat   *chatrepo.Repository
-	users  *authrepo.Repository
-	online OnlineChecker
+// MediaLookup loads uploaded media metadata for chat message validation.
+type MediaLookup interface {
+	FindByID(ctx context.Context, id bson.ObjectID) (*mediamodel.Media, error)
 }
 
-// New creates a chat service. online may be nil (everyone treated as offline).
-func New(chat *chatrepo.Repository, users *authrepo.Repository, online OnlineChecker) *Service {
-	return &Service{chat: chat, users: users, online: online}
+// ChatStore is the persistence surface used by the chat service.
+// *chatrepo.Repository implements this interface in production.
+type ChatStore interface {
+	CreatePrivateConversation(ctx context.Context, userA, userB bson.ObjectID) (*model.Conversation, bool, error)
+	FindConversationByID(ctx context.Context, id bson.ObjectID) (*model.Conversation, error)
+	AreFriends(ctx context.Context, userA, userB bson.ObjectID) (bool, error)
+	SaveMessage(ctx context.Context, msg *model.Message) (*model.Message, error)
+	UpdateLastMessageAt(ctx context.Context, conversationID bson.ObjectID, at time.Time) error
+	MarkMessageDelivered(ctx context.Context, messageID bson.ObjectID, at time.Time) (*model.Message, bool, error)
+	FindMessagesByIDs(ctx context.Context, ids []bson.ObjectID) ([]model.Message, error)
+	MarkMessagesRead(ctx context.Context, conversationID, receiverID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error)
+	CountUnreadInConversation(ctx context.Context, receiverID, conversationID bson.ObjectID) (int64, error)
+	CountUnreadTotal(ctx context.Context, receiverID bson.ObjectID) (int64, error)
+	ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64) ([]model.Conversation, int64, error)
+	FindLatestMessagesByConversationIDs(ctx context.Context, conversationIDs []bson.ObjectID) (map[string]*model.Message, error)
+	CountUnreadByConversations(ctx context.Context, receiverID bson.ObjectID, conversationIDs []bson.ObjectID) (map[string]int64, error)
+	FriendIDsAmong(ctx context.Context, userID bson.ObjectID, otherIDs []bson.ObjectID) (map[string]bool, error)
+	ListMessagesByConversationAfter(ctx context.Context, conversationID bson.ObjectID, after *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
+}
+
+// Service holds chat business logic.
+type Service struct {
+	chat   ChatStore
+	users  *authrepo.Repository
+	online OnlineChecker
+	media  MediaLookup
+}
+
+// New creates a chat service. online and media may be nil when unused by the call path.
+func New(chat ChatStore, users *authrepo.Repository, online OnlineChecker, media MediaLookup) *Service {
+	return &Service{chat: chat, users: users, online: online, media: media}
+}
+
+func newServiceWithDeps(chat ChatStore, media MediaLookup) *Service {
+	return &Service{chat: chat, media: media}
 }
 
 // GetOrCreatePrivateInput is the authenticated create/get private conversation command.
@@ -128,15 +163,18 @@ type SendTextInput struct {
 
 // MessageResponse is the API representation of a chat message.
 type MessageResponse struct {
-	ID             string    `json:"id"`
-	ConversationID string    `json:"conversation_id"`
-	SenderID       string    `json:"sender_id"`
-	ReceiverID     string    `json:"receiver_id"`
-	MessageType    string    `json:"message_type"`
-	Content        string    `json:"content"`
-	Status         string    `json:"status"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID              string    `json:"id"`
+	ConversationID  string    `json:"conversation_id"`
+	SenderID        string    `json:"sender_id"`
+	ReceiverID      string    `json:"receiver_id"`
+	MessageType     string    `json:"message_type"`
+	Content         string    `json:"content"`
+	MediaID         *string   `json:"media_id,omitempty"`
+	URL             *string   `json:"url,omitempty"`
+	DurationSeconds *int      `json:"duration_seconds,omitempty"`
+	Status          string    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // SendTextMessage saves a text message in a private conversation between friends.
@@ -208,6 +246,171 @@ func (s *Service) SendTextMessage(ctx context.Context, in SendTextInput) (*Messa
 	return toMessageResponse(saved), nil
 }
 
+// SendMediaInput is the authenticated send-media-message command (image, video, or audio).
+type SendMediaInput struct {
+	SenderID        bson.ObjectID
+	ConversationID  string
+	MediaID         string
+	Type            string
+	DurationSeconds *int
+}
+
+// SendImageInput is the authenticated send-image-message command.
+type SendImageInput = SendMediaInput
+
+// SendVideoInput is the authenticated send-video-message command.
+type SendVideoInput = SendMediaInput
+
+// SendAudioInput is the authenticated send-audio-message command.
+type SendAudioInput = SendMediaInput
+
+// SendImageMessage saves an image message that references previously uploaded media.
+func (s *Service) SendImageMessage(ctx context.Context, in SendImageInput) (*MessageResponse, error) {
+	in.Type = model.MessageTypeImage
+	return s.SendMediaMessage(ctx, in)
+}
+
+// SendVideoMessage saves a video message that references previously uploaded media.
+func (s *Service) SendVideoMessage(ctx context.Context, in SendVideoInput) (*MessageResponse, error) {
+	in.Type = model.MessageTypeVideo
+	return s.SendMediaMessage(ctx, in)
+}
+
+// SendAudioMessage saves an audio/voice-note message that references previously uploaded media.
+func (s *Service) SendAudioMessage(ctx context.Context, in SendAudioInput) (*MessageResponse, error) {
+	in.Type = model.MessageTypeAudio
+	return s.SendMediaMessage(ctx, in)
+}
+
+// SendMediaMessage saves an image, video, or audio message that references previously uploaded media.
+// SenderID always comes from authentication context; never from the request body.
+func (s *Service) SendMediaMessage(ctx context.Context, in SendMediaInput) (*MessageResponse, error) {
+	if in.ConversationID == "" {
+		return nil, fmt.Errorf("%w: conversation_id is required", ErrInvalidInput)
+	}
+	conversationID, err := bson.ObjectIDFromHex(in.ConversationID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: conversation_id must be a valid ObjectID", ErrInvalidInput)
+	}
+
+	msgType := strings.TrimSpace(in.Type)
+	if msgType == "" {
+		return nil, fmt.Errorf("%w: type is required", ErrInvalidInput)
+	}
+	requiredCategory, err := mediaCategoryForMessageType(msgType)
+	if err != nil {
+		return nil, err
+	}
+
+	duration, err := normalizeDurationSeconds(msgType, in.DurationSeconds)
+	if err != nil {
+		return nil, err
+	}
+
+	mediaID, err := parseObjectID(in.MediaID, "media_id")
+	if err != nil {
+		return nil, err
+	}
+	if s.media == nil {
+		return nil, fmt.Errorf("media lookup is not configured")
+	}
+
+	media, err := s.media.FindByID(ctx, mediaID)
+	if err != nil {
+		return nil, err
+	}
+	if media == nil {
+		return nil, ErrMediaNotFound
+	}
+	if media.OwnerID != in.SenderID {
+		return nil, ErrForbidden
+	}
+	if media.Category != requiredCategory {
+		return nil, fmt.Errorf("%w: media must be a %s", ErrInvalidInput, requiredCategory)
+	}
+
+	conv, err := s.chat.FindConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil {
+		return nil, ErrConversationNotFound
+	}
+	if conv.Type != model.ConversationTypePrivate {
+		return nil, fmt.Errorf("%w: only private conversations are supported", ErrInvalidInput)
+	}
+	if len(conv.Participants) != 2 {
+		return nil, fmt.Errorf("%w: private conversation must have exactly two participants", ErrInvalidInput)
+	}
+
+	receiverID, ok := otherParticipant(conv.Participants, in.SenderID)
+	if !ok {
+		return nil, ErrForbidden
+	}
+
+	friends, err := s.chat.AreFriends(ctx, in.SenderID, receiverID)
+	if err != nil {
+		return nil, err
+	}
+	if !friends {
+		return nil, ErrNotFriends
+	}
+
+	now := time.Now().UTC()
+	mediaRef := media.ID
+	saved, err := s.chat.SaveMessage(ctx, &model.Message{
+		ConversationID:  conversationID,
+		SenderID:        in.SenderID,
+		ReceiverID:      receiverID,
+		MessageType:     msgType,
+		Content:         "",
+		MediaID:         &mediaRef,
+		DurationSeconds: duration,
+		Status:          model.MessageStatusSent,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.chat.UpdateLastMessageAt(ctx, conversationID, saved.CreatedAt); err != nil {
+		if errors.Is(err, chatrepo.ErrConversationNotFound) {
+			return nil, ErrConversationNotFound
+		}
+		return nil, err
+	}
+
+	return toMessageResponse(saved), nil
+}
+
+func mediaCategoryForMessageType(msgType string) (string, error) {
+	switch msgType {
+	case model.MessageTypeImage:
+		return mediamodel.CategoryImage, nil
+	case model.MessageTypeVideo:
+		return mediamodel.CategoryVideo, nil
+	case model.MessageTypeAudio:
+		return mediamodel.CategoryAudio, nil
+	default:
+		return "", fmt.Errorf("%w: type must be %q, %q, or %q", ErrInvalidInput, model.MessageTypeImage, model.MessageTypeVideo, model.MessageTypeAudio)
+	}
+}
+
+func normalizeDurationSeconds(msgType string, raw *int) (*int, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if msgType != model.MessageTypeAudio {
+		return nil, fmt.Errorf("%w: duration_seconds is only supported for audio messages", ErrInvalidInput)
+	}
+	if *raw < 1 || *raw > maxAudioDurationSeconds {
+		return nil, fmt.Errorf("%w: duration_seconds must be between 1 and %d", ErrInvalidInput, maxAudioDurationSeconds)
+	}
+	v := *raw
+	return &v, nil
+}
+
 // DeliveredReceipt is the payload for message.delivered notifications.
 type DeliveredReceipt struct {
 	ConversationID string    `json:"conversation_id"`
@@ -235,17 +438,20 @@ type TotalUnreadResponse struct {
 // MessageNewPayload is message.new WebSocket data with conversation unread count.
 // Cursor lets reconnecting clients advance their per-conversation sync watermark.
 type MessageNewPayload struct {
-	ID             string    `json:"id"`
-	ConversationID string    `json:"conversation_id"`
-	SenderID       string    `json:"sender_id"`
-	ReceiverID     string    `json:"receiver_id"`
-	MessageType    string    `json:"message_type"`
-	Content        string    `json:"content"`
-	Status         string    `json:"status"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
-	UnreadCount    int64     `json:"unread_count"`
-	Cursor         string    `json:"cursor"`
+	ID              string    `json:"id"`
+	ConversationID  string    `json:"conversation_id"`
+	SenderID        string    `json:"sender_id"`
+	ReceiverID      string    `json:"receiver_id"`
+	MessageType     string    `json:"message_type"`
+	Content         string    `json:"content"`
+	MediaID         *string   `json:"media_id,omitempty"`
+	URL             *string   `json:"url,omitempty"`
+	DurationSeconds *int      `json:"duration_seconds,omitempty"`
+	Status          string    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+	UnreadCount     int64     `json:"unread_count"`
+	Cursor          string    `json:"cursor"`
 }
 
 // MarkReadInput is the authenticated mark-messages-read command.
@@ -386,17 +592,20 @@ func (s *Service) BuildMessageNewPayload(ctx context.Context, msg *MessageRespon
 		return nil, fmt.Errorf("%w: message id is invalid", ErrInvalidInput)
 	}
 	return &MessageNewPayload{
-		ID:             msg.ID,
-		ConversationID: msg.ConversationID,
-		SenderID:       msg.SenderID,
-		ReceiverID:     msg.ReceiverID,
-		MessageType:    msg.MessageType,
-		Content:        msg.Content,
-		Status:         msg.Status,
-		CreatedAt:      msg.CreatedAt,
-		UpdatedAt:      msg.UpdatedAt,
-		UnreadCount:    unreadCount,
-		Cursor:         encodeMessageCursor(msg.CreatedAt, messageOID),
+		ID:              msg.ID,
+		ConversationID:  msg.ConversationID,
+		SenderID:        msg.SenderID,
+		ReceiverID:      msg.ReceiverID,
+		MessageType:     msg.MessageType,
+		Content:         msg.Content,
+		MediaID:         msg.MediaID,
+		URL:             msg.URL,
+		DurationSeconds: msg.DurationSeconds,
+		Status:          msg.Status,
+		CreatedAt:       msg.CreatedAt,
+		UpdatedAt:       msg.UpdatedAt,
+		UnreadCount:     unreadCount,
+		Cursor:          encodeMessageCursor(msg.CreatedAt, messageOID),
 	}, nil
 }
 
@@ -454,11 +663,13 @@ type PublicParticipant struct {
 
 // LastMessageSummary is the latest message preview for a conversation list item.
 type LastMessageSummary struct {
-	MessageID   string    `json:"message_id"`
-	Content     string    `json:"content"`
-	MessageType string    `json:"message_type"`
-	SenderID    string    `json:"sender_id"`
-	CreatedAt   time.Time `json:"created_at"`
+	MessageID       string    `json:"message_id"`
+	Content         string    `json:"content"`
+	MessageType     string    `json:"message_type"`
+	MediaID         *string   `json:"media_id,omitempty"`
+	DurationSeconds *int      `json:"duration_seconds,omitempty"`
+	SenderID        string    `json:"sender_id"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // ConversationListItem is one conversation in the authenticated user's inbox list.
@@ -586,11 +797,13 @@ func toLastMessageSummary(msg *model.Message) *LastMessageSummary {
 		return nil
 	}
 	return &LastMessageSummary{
-		MessageID:   msg.ID.Hex(),
-		Content:     msg.Content,
-		MessageType: msg.MessageType,
-		SenderID:    msg.SenderID.Hex(),
-		CreatedAt:   msg.CreatedAt,
+		MessageID:       msg.ID.Hex(),
+		Content:         msg.Content,
+		MessageType:     msg.MessageType,
+		MediaID:         mediaIDString(msg.MediaID),
+		DurationSeconds: cloneIntPtr(msg.DurationSeconds),
+		SenderID:        msg.SenderID.Hex(),
+		CreatedAt:       msg.CreatedAt,
 	}
 }
 
@@ -598,15 +811,18 @@ func toLastMessageSummary(msg *model.Message) *LastMessageSummary {
 // Cursor is an opaque resume token for this message: pass it as ?cursor= to
 // fetch messages strictly after it (offline sync / reconnection catch-up).
 type HistoryMessageItem struct {
-	MessageID      string    `json:"message_id"`
-	ConversationID string    `json:"conversation_id"`
-	SenderID       string    `json:"sender_id"`
-	ReceiverID     string    `json:"receiver_id"`
-	MessageType    string    `json:"message_type"`
-	Content        string    `json:"content"`
-	Status         string    `json:"status"`
-	CreatedAt      time.Time `json:"created_at"`
-	Cursor         string    `json:"cursor"`
+	MessageID       string    `json:"message_id"`
+	ConversationID  string    `json:"conversation_id"`
+	SenderID        string    `json:"sender_id"`
+	ReceiverID      string    `json:"receiver_id"`
+	MessageType     string    `json:"message_type"`
+	Content         string    `json:"content"`
+	MediaID         *string   `json:"media_id,omitempty"`
+	URL             *string   `json:"url,omitempty"`
+	DurationSeconds *int      `json:"duration_seconds,omitempty"`
+	Status          string    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+	Cursor          string    `json:"cursor"`
 }
 
 // MessageHistoryResponse is a cursor-paginated message history page.
@@ -732,17 +948,23 @@ func buildMessageHistoryPage(rows []model.Message, limit int64) *MessageHistoryR
 }
 
 func toHistoryMessageItem(msg model.Message) HistoryMessageItem {
-	return HistoryMessageItem{
-		MessageID:      msg.ID.Hex(),
-		ConversationID: msg.ConversationID.Hex(),
-		SenderID:       msg.SenderID.Hex(),
-		ReceiverID:     msg.ReceiverID.Hex(),
-		MessageType:    msg.MessageType,
-		Content:        msg.Content,
-		Status:         msg.Status,
-		CreatedAt:      msg.CreatedAt,
-		Cursor:         encodeMessageCursor(msg.CreatedAt, msg.ID),
+	item := HistoryMessageItem{
+		MessageID:       msg.ID.Hex(),
+		ConversationID:  msg.ConversationID.Hex(),
+		SenderID:        msg.SenderID.Hex(),
+		ReceiverID:      msg.ReceiverID.Hex(),
+		MessageType:     msg.MessageType,
+		Content:         msg.Content,
+		MediaID:         mediaIDString(msg.MediaID),
+		DurationSeconds: cloneIntPtr(msg.DurationSeconds),
+		Status:          msg.Status,
+		CreatedAt:       msg.CreatedAt,
+		Cursor:          encodeMessageCursor(msg.CreatedAt, msg.ID),
 	}
+	if item.MediaID != nil {
+		item.URL = mediaURLString(*item.MediaID)
+	}
+	return item
 }
 
 func encodeMessageCursor(createdAt time.Time, id bson.ObjectID) string {
@@ -879,15 +1101,45 @@ func toConversationResponse(conv *model.Conversation, created bool) *Conversatio
 }
 
 func toMessageResponse(msg *model.Message) *MessageResponse {
-	return &MessageResponse{
-		ID:             msg.ID.Hex(),
-		ConversationID: msg.ConversationID.Hex(),
-		SenderID:       msg.SenderID.Hex(),
-		ReceiverID:     msg.ReceiverID.Hex(),
-		MessageType:    msg.MessageType,
-		Content:        msg.Content,
-		Status:         msg.Status,
-		CreatedAt:      msg.CreatedAt,
-		UpdatedAt:      msg.UpdatedAt,
+	resp := &MessageResponse{
+		ID:              msg.ID.Hex(),
+		ConversationID:  msg.ConversationID.Hex(),
+		SenderID:        msg.SenderID.Hex(),
+		ReceiverID:      msg.ReceiverID.Hex(),
+		MessageType:     msg.MessageType,
+		Content:         msg.Content,
+		MediaID:         mediaIDString(msg.MediaID),
+		DurationSeconds: cloneIntPtr(msg.DurationSeconds),
+		Status:          msg.Status,
+		CreatedAt:       msg.CreatedAt,
+		UpdatedAt:       msg.UpdatedAt,
 	}
+	if resp.MediaID != nil {
+		resp.URL = mediaURLString(*resp.MediaID)
+	}
+	return resp
+}
+
+func mediaIDString(id *bson.ObjectID) *string {
+	if id == nil || id.IsZero() {
+		return nil
+	}
+	v := id.Hex()
+	return &v
+}
+
+func mediaURLString(mediaID string) *string {
+	if mediaID == "" {
+		return nil
+	}
+	v := "/api/v1/media/" + mediaID
+	return &v
+}
+
+func cloneIntPtr(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
 }

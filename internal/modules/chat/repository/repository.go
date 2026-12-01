@@ -151,6 +151,16 @@ func (r *Repository) EnsureIndexes(ctx context.Context) error {
 		return fmt.Errorf("ensure messages conversation receiver status index: %w", err)
 	}
 
+	_, err = r.messages.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "media_id", Value: 1}},
+		Options: options.Index().
+			SetName("idx_messages_media_id").
+			SetPartialFilterExpression(bson.M{"media_id": bson.M{"$exists": true}}),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure messages media_id index: %w", err)
+	}
+
 	return nil
 }
 
@@ -641,6 +651,25 @@ func (r *Repository) MarkMessagesRead(
 		updatedIDs = append(updatedIDs, updated.ID)
 	}
 	return updatedIDs, nil
+}
+
+// HasSharedMediaMessage reports whether mediaID appears on a message where userID
+// is the sender or receiver. Used for secure media retrieval authorization.
+func (r *Repository) HasSharedMediaMessage(ctx context.Context, userID, mediaID bson.ObjectID) (bool, error) {
+	err := r.messages.FindOne(ctx, bson.M{
+		"media_id": mediaID,
+		"$or": []bson.M{
+			{"sender_id": userID},
+			{"receiver_id": userID},
+		},
+	}).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find shared media message: %w", err)
+	}
+	return true, nil
 }
 
 // Ensure friendsrepo is referenced so callers can pass *friendsrepo.Repository

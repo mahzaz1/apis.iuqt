@@ -25,10 +25,14 @@ import (
 	friendshandler "apis.iuqt/internal/modules/friends/handler"
 	friendsrepo "apis.iuqt/internal/modules/friends/repository"
 	friendsservice "apis.iuqt/internal/modules/friends/service"
+	mediahandler "apis.iuqt/internal/modules/media/handler"
+	mediarepo "apis.iuqt/internal/modules/media/repository"
+	mediaservice "apis.iuqt/internal/modules/media/service"
+	mediastorage "apis.iuqt/internal/modules/media/storage"
 	"apis.iuqt/internal/modules/regions"
-	"apis.iuqt/internal/presence"
 	usershandler "apis.iuqt/internal/modules/users/handler"
 	usersservice "apis.iuqt/internal/modules/users/service"
+	"apis.iuqt/internal/presence"
 	"apis.iuqt/internal/routes"
 	appws "apis.iuqt/internal/websocket"
 
@@ -95,6 +99,7 @@ func run() error {
 	repo := authrepo.New(mongoDB.Database)
 	friendsRepo := friendsrepo.New(mongoDB.Database)
 	chatRepo := chatrepo.New(mongoDB.Database, friendsRepo)
+	mediaRepo := mediarepo.New(mongoDB.Database)
 	indexCtx, indexCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer indexCancel()
 	if err := repo.EnsureIndexes(indexCtx); err != nil {
@@ -105,6 +110,9 @@ func run() error {
 	}
 	if err := chatRepo.EnsureIndexes(indexCtx); err != nil {
 		return fmt.Errorf("chat indexes: %w", err)
+	}
+	if err := mediaRepo.EnsureIndexes(indexCtx); err != nil {
+		return fmt.Errorf("media indexes: %w", err)
 	}
 
 	otpProvider := otp.NewFixedProvider(cfg.DevPhoneOTP)
@@ -145,12 +153,23 @@ func run() error {
 		Heartbeat:  cfg.PresenceHeartbeat,
 	})
 	onlineStatus := &appws.OnlineStatus{Hub: chatHub, Presence: presenceTracker}
-	chatSvc := chatservice.New(chatRepo, repo, onlineStatus)
+	localMediaStore, err := mediastorage.NewLocal(cfg.MediaUploadDir)
+	if err != nil {
+		return fmt.Errorf("media storage: %w", err)
+	}
+	mediaSvc := mediaservice.New(mediaRepo, localMediaStore, mediaservice.Config{
+		MaxUploadBytes: cfg.MediaMaxUploadBytes,
+		Access:         chatRepo,
+	})
+	mediaHTTP := mediahandler.New(mediaSvc, tokenManager)
+
+	chatSvc := chatservice.New(chatRepo, repo, onlineStatus, mediaRepo)
 	chatHub.SetPresenceObserver(appws.NewPresenceFanout(repo, friendsRepo, chatHub))
 	chatHTTP := chathandler.New(chatSvc, tokenManager, chatHub)
+	fmt.Printf("Media local storage ready (dir=%s max_upload_bytes=%d)\n", cfg.MediaUploadDir, cfg.MediaMaxUploadBytes)
 
 	mux := http.NewServeMux()
-	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP, chatHTTP)
+	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP, chatHTTP, mediaHTTP)
 
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,

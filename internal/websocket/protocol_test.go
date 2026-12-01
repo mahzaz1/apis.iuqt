@@ -32,6 +32,72 @@ func TestDecodeEnvelopeAndMessageSend(t *testing.T) {
 	}
 }
 
+func TestDecodeMessageSendImageData(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{"type":"message.send_image","data":{"conversation_id":"674b00000000000000000010","media_id":"674d00000000000000000001"}}`)
+	env, err := DecodeEnvelope(raw)
+	if err != nil {
+		t.Fatalf("DecodeEnvelope: %v", err)
+	}
+	if env.Type != EventMessageSendImage {
+		t.Fatalf("type=%q", env.Type)
+	}
+	data, err := DecodeMessageSendImageData(env.Data)
+	if err != nil {
+		t.Fatalf("DecodeMessageSendImageData: %v", err)
+	}
+	if data.ConversationID != "674b00000000000000000010" || data.MediaID != "674d00000000000000000001" {
+		t.Fatalf("unexpected data: %+v", data)
+	}
+	if _, err := DecodeMessageSendImageData(json.RawMessage(`{"conversation_id":"x"}`)); err == nil {
+		t.Fatal("expected error for missing media_id")
+	}
+}
+
+func TestDecodeMessageSendVideoData(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{"type":"message.send_video","data":{"conversation_id":"674b00000000000000000010","media_id":"674d00000000000000000002"}}`)
+	env, err := DecodeEnvelope(raw)
+	if err != nil {
+		t.Fatalf("DecodeEnvelope: %v", err)
+	}
+	if env.Type != EventMessageSendVideo {
+		t.Fatalf("type=%q", env.Type)
+	}
+	data, err := DecodeMessageSendVideoData(env.Data)
+	if err != nil {
+		t.Fatalf("DecodeMessageSendVideoData: %v", err)
+	}
+	if data.ConversationID != "674b00000000000000000010" || data.MediaID != "674d00000000000000000002" {
+		t.Fatalf("unexpected data: %+v", data)
+	}
+}
+
+func TestDecodeMessageSendAudioData(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{"type":"message.send_audio","data":{"conversation_id":"674b00000000000000000010","media_id":"674d00000000000000000003","duration_seconds":18}}`)
+	env, err := DecodeEnvelope(raw)
+	if err != nil {
+		t.Fatalf("DecodeEnvelope: %v", err)
+	}
+	if env.Type != EventMessageSendAudio {
+		t.Fatalf("type=%q", env.Type)
+	}
+	data, err := DecodeMessageSendAudioData(env.Data)
+	if err != nil {
+		t.Fatalf("DecodeMessageSendAudioData: %v", err)
+	}
+	if data.ConversationID != "674b00000000000000000010" || data.MediaID != "674d00000000000000000003" {
+		t.Fatalf("unexpected data: %+v", data)
+	}
+	if data.DurationSeconds == nil || *data.DurationSeconds != 18 {
+		t.Fatalf("duration: %+v", data.DurationSeconds)
+	}
+}
+
 func TestDecodeEnvelopeRejectsMalformed(t *testing.T) {
 	t.Parallel()
 

@@ -9,6 +9,9 @@ import (
 const (
 	EventConnectionReady  = "connection.ready"
 	EventMessageSend      = "message.send"
+	EventMessageSendImage = "message.send_image"
+	EventMessageSendVideo = "message.send_video"
+	EventMessageSendAudio = "message.send_audio"
 	EventMessageSent      = "message.sent"
 	EventMessageNew       = "message.new"
 	EventMessageDelivered = "message.delivered"
@@ -57,6 +60,25 @@ type MessageSendData struct {
 	Content        string `json:"content"`
 }
 
+// MessageSendImageData is the client payload for message.send_image.
+type MessageSendImageData struct {
+	ConversationID string `json:"conversation_id"`
+	MediaID        string `json:"media_id"`
+}
+
+// MessageSendVideoData is the client payload for message.send_video.
+type MessageSendVideoData struct {
+	ConversationID string `json:"conversation_id"`
+	MediaID        string `json:"media_id"`
+}
+
+// MessageSendAudioData is the client payload for message.send_audio.
+type MessageSendAudioData struct {
+	ConversationID  string `json:"conversation_id"`
+	MediaID         string `json:"media_id"`
+	DurationSeconds *int   `json:"duration_seconds,omitempty"`
+}
+
 // MessageReadData is the client payload for message.read.
 type MessageReadData struct {
 	ConversationID string   `json:"conversation_id"`
@@ -101,6 +123,60 @@ func DecodeMessageSendData(raw json.RawMessage) (*MessageSendData, error) {
 	}
 	if data.ConversationID == "" {
 		return nil, fmt.Errorf("conversation_id is required")
+	}
+	return &data, nil
+}
+
+// DecodeMessageSendImageData parses message.send_image data.
+func DecodeMessageSendImageData(raw json.RawMessage) (*MessageSendImageData, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("event data is required")
+	}
+	var data MessageSendImageData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, fmt.Errorf("invalid message.send_image data")
+	}
+	if data.ConversationID == "" {
+		return nil, fmt.Errorf("conversation_id is required")
+	}
+	if data.MediaID == "" {
+		return nil, fmt.Errorf("media_id is required")
+	}
+	return &data, nil
+}
+
+// DecodeMessageSendVideoData parses message.send_video data.
+func DecodeMessageSendVideoData(raw json.RawMessage) (*MessageSendVideoData, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("event data is required")
+	}
+	var data MessageSendVideoData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, fmt.Errorf("invalid message.send_video data")
+	}
+	if data.ConversationID == "" {
+		return nil, fmt.Errorf("conversation_id is required")
+	}
+	if data.MediaID == "" {
+		return nil, fmt.Errorf("media_id is required")
+	}
+	return &data, nil
+}
+
+// DecodeMessageSendAudioData parses message.send_audio data.
+func DecodeMessageSendAudioData(raw json.RawMessage) (*MessageSendAudioData, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("event data is required")
+	}
+	var data MessageSendAudioData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, fmt.Errorf("invalid message.send_audio data")
+	}
+	if data.ConversationID == "" {
+		return nil, fmt.Errorf("conversation_id is required")
+	}
+	if data.MediaID == "" {
+		return nil, fmt.Errorf("media_id is required")
 	}
 	return &data, nil
 }

@@ -43,3 +43,6 @@ Thumbs.db
 *.log
 tmp/
 temp/
+
+# Local media uploads
+uploads/

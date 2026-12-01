@@ -338,7 +338,7 @@
             "method": "GET",
             "header": [],
             "url": "http://127.0.0.1:8080/api/v1/chat/ws?token=ACCESS_TOKEN",
-            "description": "Upgrade to WebSocket after JWT auth via ?token= or Authorization Bearer.\n\nOn connect the server sends connection.ready with sync hints. Offline catch-up uses the existing history API with ?cursor= from the last processed message (see docs/CHAT_OFFLINE_SYNC.md). Deduplicate history + live events by message_id. Reconnect does not mark messages delivered/read.\n\nClient send:\n{\"type\":\"message.send\",\"data\":{\"conversation_id\":\"674b00000000000000000010\",\"content\":\"Hello\"}}\n\nClient read:\n{\"type\":\"message.read\",\"data\":{\"conversation_id\":\"674b00000000000000000010\",\"message_ids\":[\"674c00000000000000000020\"]}}\n\nServer events: connection.ready, message.sent, message.new (includes unread_count + cursor), message.delivered, message.read, presence.update (online / last_seen_at for friends), error.\n\nLocal in-memory delivery only; Redis/NATS not used yet."
+            "description": "Upgrade to WebSocket after JWT auth via ?token= or Authorization Bearer.\n\nOn connect the server sends connection.ready with sync hints. Offline catch-up uses the existing history API with ?cursor= from the last processed message (see docs/CHAT_OFFLINE_SYNC.md). Deduplicate history + live events by message_id. Reconnect does not mark messages delivered/read.\n\nClient text send:\n{\"type\":\"message.send\",\"data\":{\"conversation_id\":\"674b00000000000000000010\",\"content\":\"Hello\"}}\n\nClient image send:\n{\"type\":\"message.send_image\",\"data\":{\"conversation_id\":\"674b00000000000000000010\",\"media_id\":\"674d00000000000000000001\"}}\n\nClient video send:\n{\"type\":\"message.send_video\",\"data\":{\"conversation_id\":\"674b00000000000000000010\",\"media_id\":\"674d00000000000000000002\"}}\n\nClient audio send:\n{\"type\":\"message.send_audio\",\"data\":{\"conversation_id\":\"674b00000000000000000010\",\"media_id\":\"674d00000000000000000003\",\"duration_seconds\":18}}\n\nClient read:\n{\"type\":\"message.read\",\"data\":{\"conversation_id\":\"674b00000000000000000010\",\"message_ids\":[\"674c00000000000000000020\"]}}\n\nServer events: connection.ready, message.sent, message.new (includes unread_count + cursor; media payloads include media_id + url; audio may include duration_seconds), message.delivered, message.read, presence.update (online / last_seen_at for friends), error.\n\nLocal in-memory delivery only; Redis/NATS not used yet."
           },
           "response": [
             {
@@ -568,6 +568,102 @@
           ]
         },
         {
+          "name": "Send Image Message",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"media_id\": \"674d00000000000000000001\",\n  \"type\": \"image\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/chat/conversations/674b00000000000000000010/messages/media"
+          },
+          "response": [
+            {
+              "name": "Created",
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"id\": \"674c00000000000000000030\",\n  \"conversation_id\": \"674b00000000000000000010\",\n  \"sender_id\": \"674a00000000000000000002\",\n  \"receiver_id\": \"674a00000000000000000001\",\n  \"message_type\": \"image\",\n  \"content\": \"\",\n  \"media_id\": \"674d00000000000000000001\",\n  \"url\": \"/api/v1/media/674d00000000000000000001\",\n  \"status\": \"sent\",\n  \"created_at\": \"2026-11-26T07:11:00Z\",\n  \"updated_at\": \"2026-11-26T07:11:00Z\"\n}"
+            }
+          ]
+        },
+        {
+          "name": "Send Video Message",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"media_id\": \"674d00000000000000000002\",\n  \"type\": \"video\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/chat/conversations/674b00000000000000000010/messages/media"
+          },
+          "response": [
+            {
+              "name": "Created",
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"id\": \"674c00000000000000000031\",\n  \"conversation_id\": \"674b00000000000000000010\",\n  \"sender_id\": \"674a00000000000000000002\",\n  \"receiver_id\": \"674a00000000000000000001\",\n  \"message_type\": \"video\",\n  \"content\": \"\",\n  \"media_id\": \"674d00000000000000000002\",\n  \"url\": \"/api/v1/media/674d00000000000000000002\",\n  \"status\": \"sent\",\n  \"created_at\": \"2026-11-26T07:12:00Z\",\n  \"updated_at\": \"2026-11-26T07:12:00Z\"\n}"
+            }
+          ]
+        },
+        {
+          "name": "Send Audio Message",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"media_id\": \"674d00000000000000000003\",\n  \"type\": \"audio\",\n  \"duration_seconds\": 18\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/chat/conversations/674b00000000000000000010/messages/media"
+          },
+          "response": [
+            {
+              "name": "Created",
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"id\": \"674c00000000000000000032\",\n  \"conversation_id\": \"674b00000000000000000010\",\n  \"sender_id\": \"674a00000000000000000002\",\n  \"receiver_id\": \"674a00000000000000000001\",\n  \"message_type\": \"audio\",\n  \"content\": \"\",\n  \"media_id\": \"674d00000000000000000003\",\n  \"url\": \"/api/v1/media/674d00000000000000000003\",\n  \"duration_seconds\": 18,\n  \"status\": \"sent\",\n  \"created_at\": \"2026-11-26T07:13:00Z\",\n  \"updated_at\": \"2026-11-26T07:13:00Z\"\n}"
+            }
+          ]
+        },
+        {
           "name": "Mark Messages Read",
           "request": {
             "method": "POST",
@@ -598,6 +694,52 @@
               "body": "{\n  \"conversation_id\": \"674b00000000000000000010\",\n  \"message_ids\": [\n    \"674c00000000000000000020\",\n    \"674c00000000000000000021\"\n  ],\n  \"read_at\": \"2026-11-26T09:05:00Z\",\n  \"unread_count\": 1\n}"
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "Media",
+      "item": [
+        {
+          "name": "Upload Media",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": []
+                }
+              ]
+            },
+            "url": "http://127.0.0.1:8080/api/v1/media/upload"
+          },
+          "response": [
+            {
+              "name": "Created",
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"media_id\": \"674d00000000000000000001\",\n  \"category\": \"image\",\n  \"mime_type\": \"image/jpeg\",\n  \"file_size\": 12345,\n  \"url\": \"/api/v1/media/674d00000000000000000001\"\n}"
+            }
+          ]
+        },
+        {
+          "name": "Get Media",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/media/674d00000000000000000001"
+          }
         }
       ]
     }

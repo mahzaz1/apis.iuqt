@@ -20,6 +20,21 @@ type stubChat struct {
 	sendResp  *service.MessageResponse
 	sendErr   error
 
+	sendImageCalls int
+	lastSendImage  service.SendImageInput
+	sendImageResp  *service.MessageResponse
+	sendImageErr   error
+
+	sendVideoCalls int
+	lastSendVideo  service.SendVideoInput
+	sendVideoResp  *service.MessageResponse
+	sendVideoErr   error
+
+	sendAudioCalls int
+	lastSendAudio  service.SendAudioInput
+	sendAudioResp  *service.MessageResponse
+	sendAudioErr   error
+
 	deliverCalls int
 	deliverID    string
 	deliverResp  *service.DeliveredReceipt
@@ -42,6 +57,39 @@ func (s *stubChat) SendTextMessage(ctx context.Context, in service.SendTextInput
 		return nil, s.sendErr
 	}
 	return s.sendResp, nil
+}
+
+func (s *stubChat) SendImageMessage(ctx context.Context, in service.SendImageInput) (*service.MessageResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sendImageCalls++
+	s.lastSendImage = in
+	if s.sendImageErr != nil {
+		return nil, s.sendImageErr
+	}
+	return s.sendImageResp, nil
+}
+
+func (s *stubChat) SendVideoMessage(ctx context.Context, in service.SendVideoInput) (*service.MessageResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sendVideoCalls++
+	s.lastSendVideo = in
+	if s.sendVideoErr != nil {
+		return nil, s.sendVideoErr
+	}
+	return s.sendVideoResp, nil
+}
+
+func (s *stubChat) SendAudioMessage(ctx context.Context, in service.SendAudioInput) (*service.MessageResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sendAudioCalls++
+	s.lastSendAudio = in
+	if s.sendAudioErr != nil {
+		return nil, s.sendAudioErr
+	}
+	return s.sendAudioResp, nil
 }
 
 func (s *stubChat) MarkMessageDelivered(ctx context.Context, messageID string) (*service.DeliveredReceipt, error) {
@@ -70,17 +118,20 @@ func (s *stubChat) BuildMessageNewPayload(ctx context.Context, msg *service.Mess
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return &service.MessageNewPayload{
-		ID:             msg.ID,
-		ConversationID: msg.ConversationID,
-		SenderID:       msg.SenderID,
-		ReceiverID:     msg.ReceiverID,
-		MessageType:    msg.MessageType,
-		Content:        msg.Content,
-		Status:         msg.Status,
-		CreatedAt:      msg.CreatedAt,
-		UpdatedAt:      msg.UpdatedAt,
-		UnreadCount:    s.newUnread,
-		Cursor:         "cursor-" + msg.ID,
+		ID:              msg.ID,
+		ConversationID:  msg.ConversationID,
+		SenderID:        msg.SenderID,
+		ReceiverID:      msg.ReceiverID,
+		MessageType:     msg.MessageType,
+		Content:         msg.Content,
+		MediaID:         msg.MediaID,
+		URL:             msg.URL,
+		DurationSeconds: msg.DurationSeconds,
+		Status:          msg.Status,
+		CreatedAt:       msg.CreatedAt,
+		UpdatedAt:       msg.UpdatedAt,
+		UnreadCount:     s.newUnread,
+		Cursor:          "cursor-" + msg.ID,
 	}, nil
 }
 
@@ -230,6 +281,199 @@ func TestHandleMessageReadDuplicateIsNoop(t *testing.T) {
 		t.Fatalf("duplicate read should not notify sender, got %s", payload)
 	case <-time.After(50 * time.Millisecond):
 	}
+}
+
+func TestHandleMessageSendImageNotifiesReceiver(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	senderID := bson.NewObjectID()
+	receiverID := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	messageID := bson.NewObjectID()
+	mediaID := bson.NewObjectID()
+	mediaURL := "/api/v1/media/" + mediaID.Hex()
+
+	sender := &Client{ID: "sender", UserID: senderID, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	receiver := &Client{ID: "receiver", UserID: receiverID, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	hub.Register(sender)
+	hub.Register(receiver)
+
+	now := time.Now().UTC()
+	mediaIDStr := mediaID.Hex()
+	stub := &stubChat{
+		sendImageResp: &service.MessageResponse{
+			ID: messageID.Hex(), ConversationID: conversationID.Hex(),
+			SenderID: senderID.Hex(), ReceiverID: receiverID.Hex(),
+			MessageType: "image", MediaID: &mediaIDStr, URL: &mediaURL,
+			Status: "sent", CreatedAt: now, UpdatedAt: now,
+		},
+		deliverResp: &service.DeliveredReceipt{
+			ConversationID: conversationID.Hex(),
+			MessageID:      messageID.Hex(),
+			DeliveredAt:    now,
+			SenderID:       senderID.Hex(),
+			Changed:        true,
+		},
+		newUnread: 2,
+	}
+	sender.chat = stub
+
+	raw := []byte(`{"type":"message.send_image","data":{"conversation_id":"` + conversationID.Hex() + `","media_id":"` + mediaID.Hex() + `"}}`)
+	sender.handleIncoming(raw)
+
+	if stub.sendImageCalls != 1 {
+		t.Fatalf("sendImageCalls=%d", stub.sendImageCalls)
+	}
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageSent)
+	newPayload := readPayload(t, receiver.send)
+	assertEnvelopeType(t, newPayload, EventMessageNew)
+
+	var env Envelope
+	if err := json.Unmarshal(newPayload, &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var data map[string]any
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		t.Fatalf("data: %v", err)
+	}
+	if data["message_type"] != "image" || data["media_id"] != mediaID.Hex() {
+		t.Fatalf("unexpected message.new data: %+v", data)
+	}
+	if data["url"] != mediaURL {
+		t.Fatalf("expected retrieval url, got %+v", data["url"])
+	}
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
+}
+
+func TestHandleMessageSendVideoNotifiesReceiver(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	senderID := bson.NewObjectID()
+	receiverID := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	messageID := bson.NewObjectID()
+	mediaID := bson.NewObjectID()
+	mediaURL := "/api/v1/media/" + mediaID.Hex()
+
+	sender := &Client{ID: "sender", UserID: senderID, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	receiver := &Client{ID: "receiver", UserID: receiverID, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	hub.Register(sender)
+	hub.Register(receiver)
+
+	now := time.Now().UTC()
+	mediaIDStr := mediaID.Hex()
+	stub := &stubChat{
+		sendVideoResp: &service.MessageResponse{
+			ID: messageID.Hex(), ConversationID: conversationID.Hex(),
+			SenderID: senderID.Hex(), ReceiverID: receiverID.Hex(),
+			MessageType: "video", MediaID: &mediaIDStr, URL: &mediaURL,
+			Status: "sent", CreatedAt: now, UpdatedAt: now,
+		},
+		deliverResp: &service.DeliveredReceipt{
+			ConversationID: conversationID.Hex(),
+			MessageID:      messageID.Hex(),
+			DeliveredAt:    now,
+			SenderID:       senderID.Hex(),
+			Changed:        true,
+		},
+		newUnread: 1,
+	}
+	sender.chat = stub
+
+	raw := []byte(`{"type":"message.send_video","data":{"conversation_id":"` + conversationID.Hex() + `","media_id":"` + mediaID.Hex() + `"}}`)
+	sender.handleIncoming(raw)
+
+	if stub.sendVideoCalls != 1 {
+		t.Fatalf("sendVideoCalls=%d", stub.sendVideoCalls)
+	}
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageSent)
+	newPayload := readPayload(t, receiver.send)
+	assertEnvelopeType(t, newPayload, EventMessageNew)
+
+	var env Envelope
+	if err := json.Unmarshal(newPayload, &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var data map[string]any
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		t.Fatalf("data: %v", err)
+	}
+	if data["message_type"] != "video" || data["media_id"] != mediaID.Hex() || data["url"] != mediaURL {
+		t.Fatalf("unexpected message.new data: %+v", data)
+	}
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
+}
+
+func TestHandleMessageSendAudioNotifiesReceiver(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	senderID := bson.NewObjectID()
+	receiverID := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	messageID := bson.NewObjectID()
+	mediaID := bson.NewObjectID()
+	mediaURL := "/api/v1/media/" + mediaID.Hex()
+	duration := 18
+
+	sender := &Client{ID: "sender", UserID: senderID, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	receiver := &Client{ID: "receiver", UserID: receiverID, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	hub.Register(sender)
+	hub.Register(receiver)
+
+	now := time.Now().UTC()
+	mediaIDStr := mediaID.Hex()
+	stub := &stubChat{
+		sendAudioResp: &service.MessageResponse{
+			ID: messageID.Hex(), ConversationID: conversationID.Hex(),
+			SenderID: senderID.Hex(), ReceiverID: receiverID.Hex(),
+			MessageType: "audio", MediaID: &mediaIDStr, URL: &mediaURL,
+			DurationSeconds: &duration, Status: "sent", CreatedAt: now, UpdatedAt: now,
+		},
+		deliverResp: &service.DeliveredReceipt{
+			ConversationID: conversationID.Hex(),
+			MessageID:      messageID.Hex(),
+			DeliveredAt:    now,
+			SenderID:       senderID.Hex(),
+			Changed:        true,
+		},
+		newUnread: 4,
+	}
+	sender.chat = stub
+
+	raw := []byte(`{"type":"message.send_audio","data":{"conversation_id":"` + conversationID.Hex() + `","media_id":"` + mediaID.Hex() + `","duration_seconds":18}}`)
+	sender.handleIncoming(raw)
+
+	if stub.sendAudioCalls != 1 {
+		t.Fatalf("sendAudioCalls=%d", stub.sendAudioCalls)
+	}
+	if stub.lastSendAudio.DurationSeconds == nil || *stub.lastSendAudio.DurationSeconds != 18 {
+		t.Fatalf("duration not passed: %+v", stub.lastSendAudio.DurationSeconds)
+	}
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageSent)
+	newPayload := readPayload(t, receiver.send)
+	assertEnvelopeType(t, newPayload, EventMessageNew)
+
+	var env Envelope
+	if err := json.Unmarshal(newPayload, &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var data map[string]any
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		t.Fatalf("data: %v", err)
+	}
+	if data["message_type"] != "audio" || data["media_id"] != mediaID.Hex() {
+		t.Fatalf("unexpected message.new: %+v", data)
+	}
+	if data["url"] != mediaURL {
+		t.Fatalf("url=%v", data["url"])
+	}
+	if int(data["duration_seconds"].(float64)) != 18 {
+		t.Fatalf("duration=%v", data["duration_seconds"])
+	}
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
 }
 
 func TestHandleMessageSendValidationError(t *testing.T) {

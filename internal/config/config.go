@@ -53,10 +53,15 @@ type Config struct {
 	SMTPPassword string
 	EmailFrom    string
 
-	EmailCodeTTL           time.Duration
-	EmailCodeMaxAttempts   int
-	EmailResendMax         int
-	EmailResendCooldown    time.Duration
+	EmailCodeTTL         time.Duration
+	EmailCodeMaxAttempts int
+	EmailResendMax       int
+	EmailResendCooldown  time.Duration
+
+	// MediaMaxUploadBytes is the maximum accepted upload size per file.
+	MediaMaxUploadBytes int64
+	// MediaUploadDir is the local directory used by the local storage provider.
+	MediaUploadDir string
 }
 
 // Load reads configuration from the environment.
@@ -104,6 +109,11 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("PRESENCE_HEARTBEAT: %w", err)
 	}
 
+	mediaMaxUploadMB, err := parseInt(getEnv("MEDIA_MAX_UPLOAD_SIZE_MB", "5"))
+	if err != nil {
+		return nil, fmt.Errorf("MEDIA_MAX_UPLOAD_SIZE_MB: %w", err)
+	}
+
 	smtpUser := firstNonEmpty(os.Getenv("SMTP_USER"), os.Getenv("GMAIL_USER"))
 	smtpPassword := firstNonEmpty(os.Getenv("SMTP_PASSWORD"), os.Getenv("GMAIL_APP_PASSWORD"))
 	emailFrom := firstNonEmpty(os.Getenv("EMAIL_FROM"), smtpUser)
@@ -142,6 +152,9 @@ func Load() (*Config, error) {
 		EmailCodeMaxAttempts: emailMaxAttempts,
 		EmailResendMax:       emailResendMax,
 		EmailResendCooldown:  emailResendCooldown,
+
+		MediaMaxUploadBytes: int64(mediaMaxUploadMB) * 1024 * 1024,
+		MediaUploadDir:      getEnv("MEDIA_UPLOAD_DIR", "uploads/media"),
 	}
 
 	if cfg.Region == "" {
@@ -188,6 +201,12 @@ func Load() (*Config, error) {
 	}
 	if cfg.PresenceHeartbeat >= cfg.PresenceTTL {
 		return nil, fmt.Errorf("PRESENCE_HEARTBEAT must be less than PRESENCE_TTL")
+	}
+	if mediaMaxUploadMB <= 0 {
+		return nil, fmt.Errorf("MEDIA_MAX_UPLOAD_SIZE_MB must be positive")
+	}
+	if strings.TrimSpace(cfg.MediaUploadDir) == "" {
+		return nil, fmt.Errorf("MEDIA_UPLOAD_DIR is required")
 	}
 
 	return cfg, nil

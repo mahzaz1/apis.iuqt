@@ -35,6 +35,12 @@ type sendMessageBody struct {
 	Content string `json:"content"`
 }
 
+type sendMediaMessageBody struct {
+	MediaID         string `json:"media_id"`
+	Type            string `json:"type"`
+	DurationSeconds *int   `json:"duration_seconds"`
+}
+
 type markReadBody struct {
 	MessageIDs []string `json:"message_ids"`
 }
@@ -45,6 +51,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/chat/conversations", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.CreateOrGetConversation)))
 	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/messages", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListMessages)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMessage)))
+	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/media", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMediaMessage)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/read", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.MarkRead)))
 	mux.Handle("GET /api/v1/chat/unread-count", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetUnreadCount)))
 	mux.HandleFunc("GET /api/v1/chat/ws", h.ServeWS)
@@ -137,6 +144,35 @@ func (h *Handler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		SenderID:       senderID,
 		ConversationID: r.PathValue("conversation_id"),
 		Content:        req.Content,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	utils.JSON(w, http.StatusCreated, result)
+}
+
+// SendMediaMessage sends an image, video, or audio message referencing previously uploaded media.
+func (h *Handler) SendMediaMessage(w http.ResponseWriter, r *http.Request) {
+	senderID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req sendMediaMessageBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	result, err := h.service.SendMediaMessage(r.Context(), service.SendMediaInput{
+		SenderID:        senderID,
+		ConversationID:  r.PathValue("conversation_id"),
+		MediaID:         req.MediaID,
+		Type:            req.Type,
+		DurationSeconds: req.DurationSeconds,
 	})
 	if err != nil {
 		writeServiceError(w, err)
@@ -242,7 +278,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		utils.Error(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, service.ErrUserNotFound),
 		errors.Is(err, service.ErrConversationNotFound),
-		errors.Is(err, service.ErrMessageNotFound):
+		errors.Is(err, service.ErrMessageNotFound),
+		errors.Is(err, service.ErrMediaNotFound):
 		utils.Error(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, service.ErrNotFriends),
 		errors.Is(err, service.ErrForbidden):

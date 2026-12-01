@@ -26,6 +26,9 @@ const (
 // ChatService is the chat business API used by WebSocket handlers.
 type ChatService interface {
 	SendTextMessage(ctx context.Context, in service.SendTextInput) (*service.MessageResponse, error)
+	SendImageMessage(ctx context.Context, in service.SendImageInput) (*service.MessageResponse, error)
+	SendVideoMessage(ctx context.Context, in service.SendVideoInput) (*service.MessageResponse, error)
+	SendAudioMessage(ctx context.Context, in service.SendAudioInput) (*service.MessageResponse, error)
 	MarkMessageDelivered(ctx context.Context, messageID string) (*service.DeliveredReceipt, error)
 	MarkMessagesRead(ctx context.Context, in service.MarkReadInput) (*service.ReadReceipt, error)
 	BuildMessageNewPayload(ctx context.Context, msg *service.MessageResponse) (*service.MessageNewPayload, error)
@@ -242,6 +245,12 @@ func (c *Client) handleIncoming(payload []byte) {
 	switch env.Type {
 	case EventMessageSend:
 		c.handleMessageSend(env.Data)
+	case EventMessageSendImage:
+		c.handleMessageSendImage(env.Data)
+	case EventMessageSendVideo:
+		c.handleMessageSendVideo(env.Data)
+	case EventMessageSendAudio:
+		c.handleMessageSendAudio(env.Data)
 	case EventMessageRead:
 		c.handleMessageRead(env.Data)
 	default:
@@ -263,6 +272,78 @@ func (c *Client) handleMessageSend(raw []byte) {
 	})
 	if err != nil {
 		c.sendError(mapServiceErrorCode(err), err.Error())
+		return
+	}
+
+	c.dispatchSavedMessage(msg)
+}
+
+func (c *Client) handleMessageSendImage(raw []byte) {
+	data, err := DecodeMessageSendImageData(raw)
+	if err != nil {
+		c.sendError("invalid_payload", err.Error())
+		return
+	}
+
+	msg, err := c.chat.SendImageMessage(context.Background(), service.SendImageInput{
+		SenderID:       c.UserID,
+		ConversationID: data.ConversationID,
+		MediaID:        data.MediaID,
+		Type:           "image",
+	})
+	if err != nil {
+		c.sendError(mapServiceErrorCode(err), err.Error())
+		return
+	}
+
+	c.dispatchSavedMessage(msg)
+}
+
+func (c *Client) handleMessageSendVideo(raw []byte) {
+	data, err := DecodeMessageSendVideoData(raw)
+	if err != nil {
+		c.sendError("invalid_payload", err.Error())
+		return
+	}
+
+	msg, err := c.chat.SendVideoMessage(context.Background(), service.SendVideoInput{
+		SenderID:       c.UserID,
+		ConversationID: data.ConversationID,
+		MediaID:        data.MediaID,
+		Type:           "video",
+	})
+	if err != nil {
+		c.sendError(mapServiceErrorCode(err), err.Error())
+		return
+	}
+
+	c.dispatchSavedMessage(msg)
+}
+
+func (c *Client) handleMessageSendAudio(raw []byte) {
+	data, err := DecodeMessageSendAudioData(raw)
+	if err != nil {
+		c.sendError("invalid_payload", err.Error())
+		return
+	}
+
+	msg, err := c.chat.SendAudioMessage(context.Background(), service.SendAudioInput{
+		SenderID:        c.UserID,
+		ConversationID:  data.ConversationID,
+		MediaID:         data.MediaID,
+		Type:            "audio",
+		DurationSeconds: data.DurationSeconds,
+	})
+	if err != nil {
+		c.sendError(mapServiceErrorCode(err), err.Error())
+		return
+	}
+
+	c.dispatchSavedMessage(msg)
+}
+
+func (c *Client) dispatchSavedMessage(msg *service.MessageResponse) {
+	if msg == nil {
 		return
 	}
 
@@ -381,7 +462,8 @@ func mapServiceErrorCode(err error) string {
 		return "invalid_input"
 	case errors.Is(err, service.ErrConversationNotFound),
 		errors.Is(err, service.ErrUserNotFound),
-		errors.Is(err, service.ErrMessageNotFound):
+		errors.Is(err, service.ErrMessageNotFound),
+		errors.Is(err, service.ErrMediaNotFound):
 		return "not_found"
 	case errors.Is(err, service.ErrForbidden),
 		errors.Is(err, service.ErrNotFriends):

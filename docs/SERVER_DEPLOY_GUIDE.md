@@ -306,6 +306,6 @@ Do **not**:
 
 ## 8. Related docs
 
-- Auth & friends flows: `docs/AUTH_AND_FRIENDS_FLOW.md`
 - Project context: `docs/PROJECT_CONTEXT.md`
+- Architecture reference: `docs/reference/architecture-document-en.md`
 - Postman: `postman.json`

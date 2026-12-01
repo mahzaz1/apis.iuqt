@@ -20,7 +20,7 @@ go run ./cmd/api
 
 ## Media uploads
 
-Local authenticated media upload is available at `POST /api/v1/media/upload`. Retrieval at `GET /api/v1/media/{media_id}` is allowed for the uploader and, after media is sent in a private chat, the other participant. See `docs/MEDIA_UPLOAD.md`, `docs/CHAT_IMAGE_MESSAGES.md`, `docs/CHAT_VIDEO_MESSAGES.md`, and `docs/CHAT_AUDIO_MESSAGES.md`.
+Local authenticated media upload is available at `POST /api/v1/media/upload`. Retrieval at `GET /api/v1/media/{media_id}` is allowed for the uploader and, after media is sent in a private chat, the other participant.
 
 ## Project layout
 

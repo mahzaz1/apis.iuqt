@@ -64,20 +64,32 @@ type MediaLookup interface {
 // *chatrepo.Repository implements this interface in production.
 type ChatStore interface {
 	CreatePrivateConversation(ctx context.Context, userA, userB bson.ObjectID) (*model.Conversation, bool, error)
+	CreateGroupConversation(ctx context.Context, conv *model.Conversation) (*model.Conversation, error)
+	UpdateGroupMeta(ctx context.Context, conversationID bson.ObjectID, name, description *string, imageMediaID *bson.ObjectID, clearImage bool) (*model.Conversation, error)
+	ReplaceGroupMembership(ctx context.Context, conversationID bson.ObjectID, participants []bson.ObjectID, members []model.GroupMember, active bool) (*model.Conversation, error)
 	FindConversationByID(ctx context.Context, id bson.ObjectID) (*model.Conversation, error)
 	AreFriends(ctx context.Context, userA, userB bson.ObjectID) (bool, error)
 	SaveMessage(ctx context.Context, msg *model.Message) (*model.Message, error)
+	SaveGroupMessage(ctx context.Context, msg *model.Message, recipientIDs []bson.ObjectID) (*model.Message, error)
 	UpdateLastMessageAt(ctx context.Context, conversationID bson.ObjectID, at time.Time) error
 	MarkMessageDelivered(ctx context.Context, messageID bson.ObjectID, at time.Time) (*model.Message, bool, error)
+	MarkGroupReceiptDelivered(ctx context.Context, messageID, userID bson.ObjectID, deliveredAt time.Time) (*model.MessageReceipt, bool, error)
 	FindMessagesByIDs(ctx context.Context, ids []bson.ObjectID) ([]model.Message, error)
+	FindReceiptsByMessageIDsForUser(ctx context.Context, userID bson.ObjectID, messageIDs []bson.ObjectID) (map[string]model.MessageReceipt, error)
 	MarkMessagesRead(ctx context.Context, conversationID, receiverID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error)
+	MarkGroupReceiptsRead(ctx context.Context, conversationID, readerID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error)
 	CountUnreadInConversation(ctx context.Context, receiverID, conversationID bson.ObjectID) (int64, error)
+	CountGroupUnreadInConversation(ctx context.Context, userID, conversationID bson.ObjectID) (int64, error)
 	CountUnreadTotal(ctx context.Context, receiverID bson.ObjectID) (int64, error)
+	CountGroupUnreadTotal(ctx context.Context, userID bson.ObjectID) (int64, error)
 	ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64) ([]model.Conversation, int64, error)
 	FindLatestMessagesByConversationIDs(ctx context.Context, conversationIDs []bson.ObjectID) (map[string]*model.Message, error)
 	CountUnreadByConversations(ctx context.Context, receiverID bson.ObjectID, conversationIDs []bson.ObjectID) (map[string]int64, error)
+	CountGroupUnreadByConversations(ctx context.Context, userID bson.ObjectID, conversationIDs []bson.ObjectID) (map[string]int64, error)
 	FriendIDsAmong(ctx context.Context, userID bson.ObjectID, otherIDs []bson.ObjectID) (map[string]bool, error)
 	ListMessagesByConversationAfter(ctx context.Context, conversationID bson.ObjectID, after *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
+	UserTouchedGroup(ctx context.Context, userID, conversationID bson.ObjectID) (bool, error)
+	EnsureSoftLeftGroupMember(ctx context.Context, conversationID, userID bson.ObjectID) (*model.Conversation, error)
 }
 
 // Service holds chat business logic.
@@ -166,7 +178,7 @@ type MessageResponse struct {
 	ID              string    `json:"id"`
 	ConversationID  string    `json:"conversation_id"`
 	SenderID        string    `json:"sender_id"`
-	ReceiverID      string    `json:"receiver_id"`
+	ReceiverID      string    `json:"receiver_id,omitempty"`
 	MessageType     string    `json:"message_type"`
 	Content         string    `json:"content"`
 	MediaID         *string   `json:"media_id,omitempty"`
@@ -177,7 +189,7 @@ type MessageResponse struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
-// SendTextMessage saves a text message in a private conversation between friends.
+// SendTextMessage saves a text message in a private or group conversation.
 // SenderID always comes from authentication context; never from the request body.
 func (s *Service) SendTextMessage(ctx context.Context, in SendTextInput) (*MessageResponse, error) {
 	if in.ConversationID == "" {
@@ -197,52 +209,25 @@ func (s *Service) SendTextMessage(ctx context.Context, in SendTextInput) (*Messa
 	if err != nil {
 		return nil, err
 	}
-	if conv == nil {
-		return nil, ErrConversationNotFound
-	}
-
-	if conv.Type != model.ConversationTypePrivate {
-		return nil, fmt.Errorf("%w: only private conversations are supported", ErrInvalidInput)
-	}
-	if len(conv.Participants) != 2 {
-		return nil, fmt.Errorf("%w: private conversation must have exactly two participants", ErrInvalidInput)
-	}
-
-	receiverID, ok := otherParticipant(conv.Participants, in.SenderID)
-	if !ok {
-		return nil, ErrForbidden
-	}
-
-	friends, err := s.chat.AreFriends(ctx, in.SenderID, receiverID)
-	if err != nil {
+	if err := authorizeSendableConversation(conv, in.SenderID); err != nil {
 		return nil, err
-	}
-	if !friends {
-		return nil, ErrNotFriends
 	}
 
 	now := time.Now().UTC()
-	saved, err := s.chat.SaveMessage(ctx, &model.Message{
+	msg := &model.Message{
 		ConversationID: conversationID,
 		SenderID:       in.SenderID,
-		ReceiverID:     receiverID,
 		MessageType:    model.MessageTypeText,
 		Content:        content,
 		Status:         model.MessageStatusSent,
 		CreatedAt:      now,
 		UpdatedAt:      now,
-	})
+	}
+
+	saved, err := s.persistMessage(ctx, conv, msg)
 	if err != nil {
 		return nil, err
 	}
-
-	if err := s.chat.UpdateLastMessageAt(ctx, conversationID, saved.CreatedAt); err != nil {
-		if errors.Is(err, chatrepo.ErrConversationNotFound) {
-			return nil, ErrConversationNotFound
-		}
-		return nil, err
-	}
-
 	return toMessageResponse(saved), nil
 }
 
@@ -333,35 +318,15 @@ func (s *Service) SendMediaMessage(ctx context.Context, in SendMediaInput) (*Mes
 	if err != nil {
 		return nil, err
 	}
-	if conv == nil {
-		return nil, ErrConversationNotFound
-	}
-	if conv.Type != model.ConversationTypePrivate {
-		return nil, fmt.Errorf("%w: only private conversations are supported", ErrInvalidInput)
-	}
-	if len(conv.Participants) != 2 {
-		return nil, fmt.Errorf("%w: private conversation must have exactly two participants", ErrInvalidInput)
-	}
-
-	receiverID, ok := otherParticipant(conv.Participants, in.SenderID)
-	if !ok {
-		return nil, ErrForbidden
-	}
-
-	friends, err := s.chat.AreFriends(ctx, in.SenderID, receiverID)
-	if err != nil {
+	if err := authorizeSendableConversation(conv, in.SenderID); err != nil {
 		return nil, err
-	}
-	if !friends {
-		return nil, ErrNotFriends
 	}
 
 	now := time.Now().UTC()
 	mediaRef := media.ID
-	saved, err := s.chat.SaveMessage(ctx, &model.Message{
+	msg := &model.Message{
 		ConversationID:  conversationID,
 		SenderID:        in.SenderID,
-		ReceiverID:      receiverID,
 		MessageType:     msgType,
 		Content:         "",
 		MediaID:         &mediaRef,
@@ -369,19 +334,89 @@ func (s *Service) SendMediaMessage(ctx context.Context, in SendMediaInput) (*Mes
 		Status:          model.MessageStatusSent,
 		CreatedAt:       now,
 		UpdatedAt:       now,
-	})
+	}
+
+	saved, err := s.persistMessage(ctx, conv, msg)
 	if err != nil {
 		return nil, err
 	}
+	return toMessageResponse(saved), nil
+}
 
-	if err := s.chat.UpdateLastMessageAt(ctx, conversationID, saved.CreatedAt); err != nil {
+func (s *Service) persistMessage(ctx context.Context, conv *model.Conversation, msg *model.Message) (*model.Message, error) {
+	var saved *model.Message
+	switch conv.Type {
+	case model.ConversationTypePrivate:
+		receiverID, ok := otherParticipant(conv.Participants, msg.SenderID)
+		if !ok {
+			return nil, ErrForbidden
+		}
+		friends, err := s.chat.AreFriends(ctx, msg.SenderID, receiverID)
+		if err != nil {
+			return nil, err
+		}
+		if !friends {
+			return nil, ErrNotFriends
+		}
+		msg.ReceiverID = receiverID
+		var errSave error
+		saved, errSave = s.chat.SaveMessage(ctx, msg)
+		if errSave != nil {
+			return nil, errSave
+		}
+	case model.ConversationTypeGroup:
+		recipients := make([]bson.ObjectID, 0, len(conv.Members))
+		for _, id := range conv.ActiveMemberIDs() {
+			if id != msg.SenderID {
+				recipients = append(recipients, id)
+			}
+		}
+		var errSave error
+		saved, errSave = s.chat.SaveGroupMessage(ctx, msg, recipients)
+		if errSave != nil {
+			return nil, errSave
+		}
+	default:
+		return nil, fmt.Errorf("%w: unsupported conversation type", ErrInvalidInput)
+	}
+	if err := s.chat.UpdateLastMessageAt(ctx, conv.ID, saved.CreatedAt); err != nil {
 		if errors.Is(err, chatrepo.ErrConversationNotFound) {
 			return nil, ErrConversationNotFound
 		}
 		return nil, err
 	}
+	return saved, nil
+}
 
-	return toMessageResponse(saved), nil
+func authorizeSendableConversation(conv *model.Conversation, senderID bson.ObjectID) error {
+	if conv == nil {
+		return ErrConversationNotFound
+	}
+	switch conv.Type {
+	case model.ConversationTypePrivate:
+		if !conv.IsActive() {
+			return ErrConversationNotFound
+		}
+		if !isParticipant(conv.Participants, senderID) {
+			return ErrForbidden
+		}
+		if len(conv.Participants) != 2 {
+			return fmt.Errorf("%w: private conversation must have exactly two participants", ErrInvalidInput)
+		}
+	case model.ConversationTypeGroup:
+		// Former members / inactive groups stay readable but cannot send → 403 (not 404).
+		if !isParticipant(conv.Participants, senderID) {
+			if _, ok := conv.FindMember(senderID); !ok {
+				return ErrForbidden
+			}
+		}
+		if !conv.IsActive() || !conv.IsActiveMember(senderID) {
+			return ErrForbidden
+		}
+	default:
+		return fmt.Errorf("%w: unsupported conversation type", ErrInvalidInput)
+	}
+	return nil
 }
 
 func mediaCategoryForMessageType(msgType string) (string, error) {
@@ -416,6 +451,7 @@ type DeliveredReceipt struct {
 	ConversationID string    `json:"conversation_id"`
 	MessageID      string    `json:"message_id"`
 	DeliveredAt    time.Time `json:"delivered_at"`
+	UserID         string    `json:"user_id,omitempty"`
 	SenderID       string    `json:"-"`
 	Changed        bool      `json:"-"`
 }
@@ -426,7 +462,9 @@ type ReadReceipt struct {
 	MessageIDs     []string  `json:"message_ids"`
 	ReadAt         time.Time `json:"read_at"`
 	UnreadCount    int64     `json:"unread_count"`
+	UserID         string    `json:"user_id,omitempty"`
 	SenderID       string    `json:"-"`
+	SenderIDs      []string  `json:"-"`
 	ReaderID       string    `json:"-"`
 }
 
@@ -441,7 +479,7 @@ type MessageNewPayload struct {
 	ID              string    `json:"id"`
 	ConversationID  string    `json:"conversation_id"`
 	SenderID        string    `json:"sender_id"`
-	ReceiverID      string    `json:"receiver_id"`
+	ReceiverID      string    `json:"receiver_id,omitempty"`
 	MessageType     string    `json:"message_type"`
 	Content         string    `json:"content"`
 	MediaID         *string   `json:"media_id,omitempty"`
@@ -461,7 +499,7 @@ type MarkReadInput struct {
 	MessageIDs     []string
 }
 
-// MarkMessageDelivered upgrades a message from sent to delivered when WS delivery succeeds.
+// MarkMessageDelivered upgrades a private message from sent to delivered when WS delivery succeeds.
 // Duplicate calls and already-read messages are no-ops (Changed=false).
 func (s *Service) MarkMessageDelivered(ctx context.Context, messageID string) (*DeliveredReceipt, error) {
 	oid, err := parseObjectID(messageID, "message_id")
@@ -482,7 +520,44 @@ func (s *Service) MarkMessageDelivered(ctx context.Context, messageID string) (*
 		ConversationID: updated.ConversationID.Hex(),
 		MessageID:      updated.ID.Hex(),
 		DeliveredAt:    now,
+		UserID:         updated.ReceiverID.Hex(),
 		SenderID:       updated.SenderID.Hex(),
+		Changed:        true,
+	}, nil
+}
+
+// MarkGroupMessageDelivered upgrades one member's group receipt to delivered.
+func (s *Service) MarkGroupMessageDelivered(ctx context.Context, messageID string, userID bson.ObjectID) (*DeliveredReceipt, error) {
+	oid, err := parseObjectID(messageID, "message_id")
+	if err != nil {
+		return nil, err
+	}
+	messages, err := s.chat.FindMessagesByIDs(ctx, []bson.ObjectID{oid})
+	if err != nil {
+		return nil, err
+	}
+	if len(messages) == 0 {
+		return nil, ErrMessageNotFound
+	}
+	msg := messages[0]
+	if !msg.ReceiverID.IsZero() {
+		return nil, fmt.Errorf("%w: not a group message", ErrInvalidInput)
+	}
+
+	now := time.Now().UTC()
+	updated, changed, err := s.chat.MarkGroupReceiptDelivered(ctx, oid, userID, now)
+	if err != nil {
+		return nil, err
+	}
+	if !changed || updated == nil {
+		return &DeliveredReceipt{Changed: false}, nil
+	}
+	return &DeliveredReceipt{
+		ConversationID: updated.ConversationID.Hex(),
+		MessageID:      updated.MessageID.Hex(),
+		DeliveredAt:    now,
+		UserID:         userID.Hex(),
+		SenderID:       msg.SenderID.Hex(),
 		Changed:        true,
 	}, nil
 }
@@ -509,7 +584,7 @@ func (s *Service) MarkMessagesRead(ctx context.Context, in MarkReadInput) (*Read
 	if err != nil {
 		return nil, err
 	}
-	if err := authorizeConversationAccess(conv, in.ReaderID); err != nil {
+	if conv, err = s.authorizeConversationAccess(ctx, conv, in.ReaderID); err != nil {
 		return nil, err
 	}
 
@@ -521,15 +596,40 @@ func (s *Service) MarkMessagesRead(ctx context.Context, in MarkReadInput) (*Read
 		return nil, ErrMessageNotFound
 	}
 
-	senderID, err := validateMessagesForRead(in.ReaderID, conversationID, messages)
-	if err != nil {
-		return nil, err
-	}
-
 	readAt := time.Now().UTC()
-	updatedIDs, err := s.chat.MarkMessagesRead(ctx, conversationID, in.ReaderID, messageIDs, readAt)
-	if err != nil {
-		return nil, err
+	var (
+		updatedIDs []bson.ObjectID
+		senderID   bson.ObjectID
+		senderIDs  []string
+		unreadCount int64
+	)
+
+	if conv.Type == model.ConversationTypeGroup {
+		senderIDs, err = validateGroupMessagesForRead(in.ReaderID, conversationID, messages)
+		if err != nil {
+			return nil, err
+		}
+		updatedIDs, err = s.chat.MarkGroupReceiptsRead(ctx, conversationID, in.ReaderID, messageIDs, readAt)
+		if err != nil {
+			return nil, err
+		}
+		unreadCount, err = s.chat.CountGroupUnreadInConversation(ctx, in.ReaderID, conversationID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		senderID, err = validateMessagesForRead(in.ReaderID, conversationID, messages)
+		if err != nil {
+			return nil, err
+		}
+		updatedIDs, err = s.chat.MarkMessagesRead(ctx, conversationID, in.ReaderID, messageIDs, readAt)
+		if err != nil {
+			return nil, err
+		}
+		unreadCount, err = s.chat.CountUnreadInConversation(ctx, in.ReaderID, conversationID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	ids := make([]string, 0, len(updatedIDs))
@@ -537,28 +637,34 @@ func (s *Service) MarkMessagesRead(ctx context.Context, in MarkReadInput) (*Read
 		ids = append(ids, id.Hex())
 	}
 
-	unreadCount, err := s.chat.CountUnreadInConversation(ctx, in.ReaderID, conversationID)
-	if err != nil {
-		return nil, err
-	}
-
-	return &ReadReceipt{
+	receipt := &ReadReceipt{
 		ConversationID: conversationID.Hex(),
 		MessageIDs:     ids,
 		ReadAt:         readAt,
 		UnreadCount:    unreadCount,
-		SenderID:       senderID.Hex(),
+		UserID:         in.ReaderID.Hex(),
 		ReaderID:       in.ReaderID.Hex(),
-	}, nil
+		SenderIDs:      senderIDs,
+	}
+	if !senderID.IsZero() {
+		receipt.SenderID = senderID.Hex()
+	} else if len(senderIDs) == 1 {
+		receipt.SenderID = senderIDs[0]
+	}
+	return receipt, nil
 }
 
-// GetTotalUnreadCount returns unread messages received by the authenticated user.
+// GetTotalUnreadCount returns unread private + group messages for the authenticated user.
 func (s *Service) GetTotalUnreadCount(ctx context.Context, userID bson.ObjectID) (*TotalUnreadResponse, error) {
-	total, err := s.chat.CountUnreadTotal(ctx, userID)
+	privateTotal, err := s.chat.CountUnreadTotal(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	return &TotalUnreadResponse{TotalUnread: total}, nil
+	groupTotal, err := s.chat.CountGroupUnreadTotal(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return &TotalUnreadResponse{TotalUnread: privateTotal + groupTotal}, nil
 }
 
 // CountUnreadInConversation returns unread messages for one conversation and receiver.
@@ -567,23 +673,40 @@ func (s *Service) CountUnreadInConversation(ctx context.Context, userID bson.Obj
 	if err != nil {
 		return 0, err
 	}
+	conv, err := s.chat.FindConversationByID(ctx, oid)
+	if err != nil {
+		return 0, err
+	}
+	if conv != nil && conv.Type == model.ConversationTypeGroup {
+		return s.chat.CountGroupUnreadInConversation(ctx, userID, oid)
+	}
 	return s.chat.CountUnreadInConversation(ctx, userID, oid)
 }
 
-// BuildMessageNewPayload attaches the receiver's conversation unread count to a saved message.
-func (s *Service) BuildMessageNewPayload(ctx context.Context, msg *MessageResponse) (*MessageNewPayload, error) {
+// BuildMessageNewPayload attaches a recipient's conversation unread count to a saved message.
+// For group messages, recipientID must be provided (the user receiving message.new).
+func (s *Service) BuildMessageNewPayload(ctx context.Context, msg *MessageResponse, recipientID ...bson.ObjectID) (*MessageNewPayload, error) {
 	if msg == nil {
 		return nil, fmt.Errorf("%w: message is required", ErrInvalidInput)
-	}
-	receiverID, err := bson.ObjectIDFromHex(msg.ReceiverID)
-	if err != nil {
-		return nil, fmt.Errorf("%w: receiver_id is invalid", ErrInvalidInput)
 	}
 	conversationID, err := bson.ObjectIDFromHex(msg.ConversationID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: conversation_id is invalid", ErrInvalidInput)
 	}
-	unreadCount, err := s.chat.CountUnreadInConversation(ctx, receiverID, conversationID)
+
+	var unreadUser bson.ObjectID
+	if len(recipientID) > 0 && !recipientID[0].IsZero() {
+		unreadUser = recipientID[0]
+	} else if msg.ReceiverID != "" {
+		unreadUser, err = bson.ObjectIDFromHex(msg.ReceiverID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: receiver_id is invalid", ErrInvalidInput)
+		}
+	} else {
+		return nil, fmt.Errorf("%w: recipient is required for group message.new", ErrInvalidInput)
+	}
+
+	unreadCount, err := s.CountUnreadInConversation(ctx, unreadUser, conversationID.Hex())
 	if err != nil {
 		return nil, err
 	}
@@ -628,6 +751,27 @@ func validateMessagesForRead(readerID, conversationID bson.ObjectID, messages []
 		}
 	}
 	return senderID, nil
+}
+
+func validateGroupMessagesForRead(readerID, conversationID bson.ObjectID, messages []model.Message) ([]string, error) {
+	senderSet := make(map[string]struct{}, len(messages))
+	for _, msg := range messages {
+		if msg.ConversationID != conversationID {
+			return nil, fmt.Errorf("%w: message does not belong to conversation", ErrInvalidInput)
+		}
+		if !msg.ReceiverID.IsZero() {
+			return nil, fmt.Errorf("%w: message is not a group message", ErrInvalidInput)
+		}
+		if msg.SenderID == readerID {
+			return nil, ErrForbidden
+		}
+		senderSet[msg.SenderID.Hex()] = struct{}{}
+	}
+	out := make([]string, 0, len(senderSet))
+	for id := range senderSet {
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 func parseUniqueObjectIDs(rawIDs []string, field string) ([]bson.ObjectID, error) {
@@ -676,10 +820,16 @@ type LastMessageSummary struct {
 type ConversationListItem struct {
 	ConversationID string              `json:"conversation_id"`
 	Type           string              `json:"type"`
-	Participant    PublicParticipant   `json:"participant"`
+	Participant    *PublicParticipant  `json:"participant,omitempty"`
+	Name           string              `json:"name,omitempty"`
+	Description    string              `json:"description,omitempty"`
+	ImageMediaID   *string             `json:"image_media_id,omitempty"`
+	ImageURL       *string             `json:"image_url,omitempty"`
+	MembersCount   int                 `json:"members_count,omitempty"`
+	MyRole         string              `json:"my_role,omitempty"`
 	LastMessage    *LastMessageSummary `json:"last_message"`
 	UnreadCount    int64               `json:"unread_count"`
-	// CanMessage is true when the viewer may send messages (currently: still friends).
+	// CanMessage is true when the viewer may send messages.
 	CanMessage bool `json:"can_message"`
 }
 
@@ -691,8 +841,8 @@ type ConversationListResponse struct {
 	Total  int64                  `json:"total"`
 }
 
-// ListConversations returns the authenticated user's private conversations with
-// the other participant's public profile and latest message preview.
+// ListConversations returns the authenticated user's private and group conversations
+// with latest message preview and unread counts.
 func (s *Service) ListConversations(ctx context.Context, userID bson.ObjectID, limitRaw, offsetRaw string) (*ConversationListResponse, error) {
 	limit, offset, err := parsePagination(limitRaw, offsetRaw)
 	if err != nil {
@@ -704,12 +854,37 @@ func (s *Service) ListConversations(ctx context.Context, userID bson.ObjectID, l
 		return nil, err
 	}
 
+	// Self-heal hard-removed former members so later leave/list stays consistent.
+	for i := range conversations {
+		if conversations[i].Type != model.ConversationTypeGroup {
+			continue
+		}
+		if conversations[i].IsActiveMember(userID) || isParticipant(conversations[i].Participants, userID) {
+			continue
+		}
+		if _, ok := conversations[i].FindMember(userID); ok {
+			continue
+		}
+		healed, healErr := s.chat.EnsureSoftLeftGroupMember(ctx, conversations[i].ID, userID)
+		if healErr == nil && healed != nil {
+			conversations[i] = *healed
+		}
+	}
+
 	conversationIDs := make([]bson.ObjectID, 0, len(conversations))
+	privateIDs := make([]bson.ObjectID, 0, len(conversations))
+	groupIDs := make([]bson.ObjectID, 0, len(conversations))
 	participantIDs := make([]bson.ObjectID, 0, len(conversations))
 	for _, conv := range conversations {
 		conversationIDs = append(conversationIDs, conv.ID)
-		if other, ok := otherParticipant(conv.Participants, userID); ok {
-			participantIDs = append(participantIDs, other)
+		switch conv.Type {
+		case model.ConversationTypePrivate:
+			privateIDs = append(privateIDs, conv.ID)
+			if other, ok := otherParticipant(conv.Participants, userID); ok {
+				participantIDs = append(participantIDs, other)
+			}
+		case model.ConversationTypeGroup:
+			groupIDs = append(groupIDs, conv.ID)
 		}
 	}
 
@@ -721,7 +896,11 @@ func (s *Service) ListConversations(ctx context.Context, userID bson.ObjectID, l
 	if err != nil {
 		return nil, err
 	}
-	unreadByConversation, err := s.chat.CountUnreadByConversations(ctx, userID, conversationIDs)
+	privateUnread, err := s.chat.CountUnreadByConversations(ctx, userID, privateIDs)
+	if err != nil {
+		return nil, err
+	}
+	groupUnread, err := s.chat.CountGroupUnreadByConversations(ctx, userID, groupIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -733,19 +912,37 @@ func (s *Service) ListConversations(ctx context.Context, userID bson.ObjectID, l
 
 	items := make([]ConversationListItem, 0, len(conversations))
 	for _, conv := range conversations {
-		otherID, ok := otherParticipant(conv.Participants, userID)
-		if !ok {
-			// Skip malformed conversations rather than leaking incomplete rows.
-			continue
-		}
-		items = append(items, ConversationListItem{
+		item := ConversationListItem{
 			ConversationID: conv.ID.Hex(),
 			Type:           conv.Type,
-			Participant:    toPublicParticipant(otherID, usersByID[otherID.Hex()], onlineByUser[otherID.Hex()]),
 			LastMessage:    toLastMessageSummary(latestByConversation[conv.ID.Hex()]),
-			UnreadCount:    unreadByConversation[conv.ID.Hex()],
-			CanMessage:     canMessageByUser[otherID.Hex()],
-		})
+		}
+		switch conv.Type {
+		case model.ConversationTypePrivate:
+			otherID, ok := otherParticipant(conv.Participants, userID)
+			if !ok {
+				continue
+			}
+			participant := toPublicParticipant(otherID, usersByID[otherID.Hex()], onlineByUser[otherID.Hex()])
+			item.Participant = &participant
+			item.UnreadCount = privateUnread[conv.ID.Hex()]
+			item.CanMessage = canMessageByUser[otherID.Hex()]
+		case model.ConversationTypeGroup:
+			item.Name = conv.Name
+			item.Description = conv.Description
+			item.ImageMediaID = mediaIDString(conv.ImageMediaID)
+			if item.ImageMediaID != nil {
+				item.ImageURL = mediaURLString(*item.ImageMediaID)
+			}
+			item.MembersCount = conv.ActiveMemberCount()
+			item.MyRole = conv.MemberRole(userID)
+			item.UnreadCount = groupUnread[conv.ID.Hex()]
+			// Same pattern as unfriend: thread stays listed, messaging blocked after leave/remove.
+			item.CanMessage = conv.IsActive() && conv.IsActiveMember(userID)
+		default:
+			continue
+		}
+		items = append(items, item)
 	}
 
 	return &ConversationListResponse{
@@ -814,7 +1011,7 @@ type HistoryMessageItem struct {
 	MessageID       string    `json:"message_id"`
 	ConversationID  string    `json:"conversation_id"`
 	SenderID        string    `json:"sender_id"`
-	ReceiverID      string    `json:"receiver_id"`
+	ReceiverID      string    `json:"receiver_id,omitempty"`
 	MessageType     string    `json:"message_type"`
 	Content         string    `json:"content"`
 	MediaID         *string   `json:"media_id,omitempty"`
@@ -867,27 +1064,32 @@ func (s *Service) ListMessageHistory(ctx context.Context, in ListMessageHistoryI
 	if err != nil {
 		return nil, err
 	}
-	if err := authorizeConversationAccess(conv, in.UserID); err != nil {
+	if conv, err = s.authorizeConversationAccess(ctx, conv, in.UserID); err != nil {
 		return nil, err
 	}
 
 	canMessage := false
 	online := false
 	var lastSeenAt *time.Time
-	if otherID, ok := otherParticipant(conv.Participants, in.UserID); ok {
-		friends, err := s.chat.AreFriends(ctx, in.UserID, otherID)
-		if err != nil {
-			return nil, err
-		}
-		canMessage = friends
-		online = s.onlineByIDs(ctx, []bson.ObjectID{otherID})[otherID.Hex()]
-		if !online {
-			if other, err := s.users.FindByID(ctx, otherID); err != nil {
+	switch conv.Type {
+	case model.ConversationTypePrivate:
+		if otherID, ok := otherParticipant(conv.Participants, in.UserID); ok {
+			friends, err := s.chat.AreFriends(ctx, in.UserID, otherID)
+			if err != nil {
 				return nil, err
-			} else if other != nil {
-				lastSeenAt = other.LastSeenAt
+			}
+			canMessage = friends
+			online = s.onlineByIDs(ctx, []bson.ObjectID{otherID})[otherID.Hex()]
+			if !online {
+				if other, err := s.users.FindByID(ctx, otherID); err != nil {
+					return nil, err
+				} else if other != nil {
+					lastSeenAt = other.LastSeenAt
+				}
 			}
 		}
+	case model.ConversationTypeGroup:
+		canMessage = conv.IsActive() && conv.IsActiveMember(in.UserID)
 	}
 
 	rows, err := s.chat.ListMessagesByConversationAfter(ctx, conversationID, after, limit+1)
@@ -896,20 +1098,80 @@ func (s *Service) ListMessageHistory(ctx context.Context, in ListMessageHistoryI
 	}
 
 	page := buildMessageHistoryPage(rows, limit)
+	if conv.Type == model.ConversationTypeGroup {
+		messageIDs := make([]bson.ObjectID, 0, len(page.Items))
+		for _, item := range page.Items {
+			if oid, err := bson.ObjectIDFromHex(item.MessageID); err == nil {
+				messageIDs = append(messageIDs, oid)
+			}
+		}
+		receipts, err := s.chat.FindReceiptsByMessageIDsForUser(ctx, in.UserID, messageIDs)
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Items {
+			if page.Items[i].SenderID == in.UserID.Hex() {
+				page.Items[i].Status = model.MessageStatusSent
+				continue
+			}
+			if receipt, ok := receipts[page.Items[i].MessageID]; ok {
+				page.Items[i].Status = receipt.Status
+			}
+		}
+	}
 	page.CanMessage = canMessage
 	page.Online = online
 	page.LastSeenAt = lastSeenAt
 	return page, nil
 }
 
+// authorizeConversationAccess allows current participants and former group members
+// (including hard-removed users recovered via message/receipt history).
+func (s *Service) authorizeConversationAccess(ctx context.Context, conv *model.Conversation, userID bson.ObjectID) (*model.Conversation, error) {
+	if conv == nil {
+		return nil, ErrConversationNotFound
+	}
+	if isParticipant(conv.Participants, userID) {
+		return conv, nil
+	}
+	if conv.Type != model.ConversationTypeGroup {
+		return nil, ErrForbidden
+	}
+	if _, ok := conv.FindMember(userID); ok {
+		healed, err := s.chat.EnsureSoftLeftGroupMember(ctx, conv.ID, userID)
+		if err == nil && healed != nil {
+			return healed, nil
+		}
+		return conv, nil
+	}
+	touched, err := s.chat.UserTouchedGroup(ctx, userID, conv.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !touched {
+		return nil, ErrForbidden
+	}
+	healed, err := s.chat.EnsureSoftLeftGroupMember(ctx, conv.ID, userID)
+	if err == nil && healed != nil {
+		return healed, nil
+	}
+	return conv, nil
+}
+
+// authorizeConversationAccess keeps a package-level helper for simple unit tests.
 func authorizeConversationAccess(conv *model.Conversation, userID bson.ObjectID) error {
 	if conv == nil {
 		return ErrConversationNotFound
 	}
-	if !isParticipant(conv.Participants, userID) {
-		return ErrForbidden
+	if isParticipant(conv.Participants, userID) {
+		return nil
 	}
-	return nil
+	if conv.Type == model.ConversationTypeGroup {
+		if _, ok := conv.FindMember(userID); ok {
+			return nil
+		}
+	}
+	return ErrForbidden
 }
 
 func isParticipant(participants []bson.ObjectID, userID bson.ObjectID) bool {
@@ -952,7 +1214,6 @@ func toHistoryMessageItem(msg model.Message) HistoryMessageItem {
 		MessageID:       msg.ID.Hex(),
 		ConversationID:  msg.ConversationID.Hex(),
 		SenderID:        msg.SenderID.Hex(),
-		ReceiverID:      msg.ReceiverID.Hex(),
 		MessageType:     msg.MessageType,
 		Content:         msg.Content,
 		MediaID:         mediaIDString(msg.MediaID),
@@ -960,6 +1221,9 @@ func toHistoryMessageItem(msg model.Message) HistoryMessageItem {
 		Status:          msg.Status,
 		CreatedAt:       msg.CreatedAt,
 		Cursor:          encodeMessageCursor(msg.CreatedAt, msg.ID),
+	}
+	if !msg.ReceiverID.IsZero() {
+		item.ReceiverID = msg.ReceiverID.Hex()
 	}
 	if item.MediaID != nil {
 		item.URL = mediaURLString(*item.MediaID)
@@ -1105,7 +1369,6 @@ func toMessageResponse(msg *model.Message) *MessageResponse {
 		ID:              msg.ID.Hex(),
 		ConversationID:  msg.ConversationID.Hex(),
 		SenderID:        msg.SenderID.Hex(),
-		ReceiverID:      msg.ReceiverID.Hex(),
 		MessageType:     msg.MessageType,
 		Content:         msg.Content,
 		MediaID:         mediaIDString(msg.MediaID),
@@ -1113,6 +1376,9 @@ func toMessageResponse(msg *model.Message) *MessageResponse {
 		Status:          msg.Status,
 		CreatedAt:       msg.CreatedAt,
 		UpdatedAt:       msg.UpdatedAt,
+	}
+	if !msg.ReceiverID.IsZero() {
+		resp.ReceiverID = msg.ReceiverID.Hex()
 	}
 	if resp.MediaID != nil {
 		resp.URL = mediaURLString(*resp.MediaID)

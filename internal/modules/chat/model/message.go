@@ -29,11 +29,13 @@ type Message struct {
 	ID              bson.ObjectID  `bson:"_id,omitempty" json:"id"`
 	ConversationID  bson.ObjectID  `bson:"conversation_id" json:"conversation_id"`
 	SenderID        bson.ObjectID  `bson:"sender_id" json:"sender_id"`
-	ReceiverID      bson.ObjectID  `bson:"receiver_id" json:"receiver_id"`
+	// ReceiverID is set for private 1:1 messages only; omitted for group messages.
+	ReceiverID      bson.ObjectID  `bson:"receiver_id,omitempty" json:"receiver_id,omitempty"`
 	MessageType     string         `bson:"message_type" json:"message_type"`
 	Content         string         `bson:"content" json:"content"`
 	MediaID         *bson.ObjectID `bson:"media_id,omitempty" json:"media_id,omitempty"`
 	DurationSeconds *int           `bson:"duration_seconds,omitempty" json:"duration_seconds,omitempty"`
+	// Status is the private-message delivery state. Group receipts live in message_receipts.
 	Status          string         `bson:"status" json:"status"`
 	DeliveredAt     *time.Time     `bson:"delivered_at,omitempty" json:"delivered_at,omitempty"`
 	ReadAt          *time.Time     `bson:"read_at,omitempty" json:"read_at,omitempty"`

@@ -306,6 +306,8 @@ Do **not**:
 
 ## 8. Related docs
 
+- API documentation: `docs/API_DOCUMENTATION.md`
+- Flutter client guide: `docs/FLUTTER_IMPLEMENTATION_GUIDE.md`
 - Project context: `docs/PROJECT_CONTEXT.md`
 - Architecture reference: `docs/reference/architecture-document-en.md`
 - Postman: `postman.json`

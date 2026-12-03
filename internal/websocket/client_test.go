@@ -45,7 +45,8 @@ type stubChat struct {
 	readResp  *service.ReadReceipt
 	readErr   error
 
-	newUnread int64
+	newUnread  int64
+	groupRecipients []bson.ObjectID
 }
 
 func (s *stubChat) SendTextMessage(ctx context.Context, in service.SendTextInput) (*service.MessageResponse, error) {
@@ -103,6 +104,22 @@ func (s *stubChat) MarkMessageDelivered(ctx context.Context, messageID string) (
 	return s.deliverResp, nil
 }
 
+func (s *stubChat) MarkGroupMessageDelivered(ctx context.Context, messageID string, userID bson.ObjectID) (*service.DeliveredReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deliverCalls++
+	s.deliverID = messageID
+	if s.deliverErr != nil {
+		return nil, s.deliverErr
+	}
+	if s.deliverResp != nil {
+		cp := *s.deliverResp
+		cp.UserID = userID.Hex()
+		return &cp, nil
+	}
+	return &service.DeliveredReceipt{Changed: false}, nil
+}
+
 func (s *stubChat) MarkMessagesRead(ctx context.Context, in service.MarkReadInput) (*service.ReadReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -114,7 +131,7 @@ func (s *stubChat) MarkMessagesRead(ctx context.Context, in service.MarkReadInpu
 	return s.readResp, nil
 }
 
-func (s *stubChat) BuildMessageNewPayload(ctx context.Context, msg *service.MessageResponse) (*service.MessageNewPayload, error) {
+func (s *stubChat) BuildMessageNewPayload(ctx context.Context, msg *service.MessageResponse, recipientID ...bson.ObjectID) (*service.MessageNewPayload, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return &service.MessageNewPayload{
@@ -133,6 +150,68 @@ func (s *stubChat) BuildMessageNewPayload(ctx context.Context, msg *service.Mess
 		UnreadCount:     s.newUnread,
 		Cursor:          "cursor-" + msg.ID,
 	}, nil
+}
+
+func (s *stubChat) ListGroupRecipientIDs(ctx context.Context, conversationID string, excludeSender bson.ObjectID) ([]bson.ObjectID, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]bson.ObjectID, 0, len(s.groupRecipients))
+	for _, id := range s.groupRecipients {
+		if id != excludeSender {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+func TestHandleGroupMessageFanout(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	senderID := bson.NewObjectID()
+	memberA := bson.NewObjectID()
+	memberB := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	messageID := bson.NewObjectID()
+
+	sender := &Client{ID: "sender", UserID: senderID, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	clientA := &Client{ID: "a", UserID: memberA, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	clientB := &Client{ID: "b", UserID: memberB, hub: hub, send: make(chan []byte, 8), done: make(chan struct{}), recentNew: map[string]struct{}{}}
+	hub.Register(sender)
+	hub.Register(clientA)
+	hub.Register(clientB)
+
+	now := time.Now().UTC()
+	stub := &stubChat{
+		sendResp: &service.MessageResponse{
+			ID: messageID.Hex(), ConversationID: conversationID.Hex(),
+			SenderID: senderID.Hex(), MessageType: "text", Content: "hi all",
+			Status: "sent", CreatedAt: now, UpdatedAt: now,
+		},
+		deliverResp: &service.DeliveredReceipt{
+			ConversationID: conversationID.Hex(),
+			MessageID:      messageID.Hex(),
+			DeliveredAt:    now,
+			SenderID:       senderID.Hex(),
+			Changed:        true,
+		},
+		newUnread:       1,
+		groupRecipients: []bson.ObjectID{memberA, memberB},
+	}
+	sender.chat = stub
+
+	raw := []byte(`{"type":"message.send","data":{"conversation_id":"` + conversationID.Hex() + `","content":"hi all"}}`)
+	sender.handleIncoming(raw)
+
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageSent)
+	assertEnvelopeType(t, readPayload(t, clientA.send), EventMessageNew)
+	assertEnvelopeType(t, readPayload(t, clientB.send), EventMessageNew)
+	// Two delivered acks (one per online member).
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
+	if stub.deliverCalls != 2 {
+		t.Fatalf("expected 2 group deliver calls, got %d", stub.deliverCalls)
+	}
 }
 
 func TestHandleMessageSendIncludesUnreadCount(t *testing.T) {

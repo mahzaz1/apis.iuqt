@@ -9,7 +9,7 @@ Multi-region social and communication backend for IUQT.
 - Redis
 - NATS JetStream
 - WebSocket
-- LiveKit
+- LiveKit (planned: one LiveKit Cloud project initially for local + international logical call types; see `docs/PROJECT_CONTEXT.md` §10)
 - Cloudinary
 
 ## Run
@@ -29,6 +29,8 @@ Local authenticated media upload is available at `POST /api/v1/media/upload`. Re
 - `pkg/utils` — small shared helpers
 - `configs/` — deployment and environment config files
 - `scripts/` — utility scripts
-- `docs/` — project context and architecture reference
+- `docs/` — project context, deploy guide, and Flutter client guide
 
-See `docs/PROJECT_CONTEXT.md` for requirements and technology decisions.
+See `docs/PROJECT_CONTEXT.md` for requirements and technology decisions.  
+See `docs/API_DOCUMENTATION.md` for complete human-readable API docs (all flows, endpoints, payloads, responses).  
+See `docs/FLUTTER_IMPLEMENTATION_GUIDE.md` for the Flutter client implementation guide.

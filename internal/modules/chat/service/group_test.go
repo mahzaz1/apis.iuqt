@@ -1,0 +1,302 @@
+package service
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"apis.iuqt/internal/modules/chat/model"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+func TestNormalizeGroupNameAndDescription(t *testing.T) {
+	t.Parallel()
+
+	if _, err := normalizeGroupName("  "); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid empty name, got %v", err)
+	}
+	name, err := normalizeGroupName("  Trip  ")
+	if err != nil || name != "Trip" {
+		t.Fatalf("unexpected name %q err=%v", name, err)
+	}
+	long := make([]rune, model.MaxGroupNameLength+1)
+	for i := range long {
+		long[i] = 'a'
+	}
+	if _, err := normalizeGroupName(string(long)); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected name too long, got %v", err)
+	}
+
+	desc, err := normalizeGroupDescription("  hello  ")
+	if err != nil || desc != "hello" {
+		t.Fatalf("unexpected description %q err=%v", desc, err)
+	}
+}
+
+func TestAuthorizeSendableConversationGroup(t *testing.T) {
+	t.Parallel()
+
+	sender := bson.NewObjectID()
+	other := bson.NewObjectID()
+	active := true
+	inactive := false
+	now := time.Now().UTC()
+	conv := &model.Conversation{
+		Type:         model.ConversationTypeGroup,
+		Participants: []bson.ObjectID{sender, other},
+		Members: []model.GroupMember{
+			{UserID: sender, Role: model.GroupRoleAdmin, JoinedAt: now},
+			{UserID: other, Role: model.GroupRoleMember, JoinedAt: now},
+		},
+		Active: &active,
+	}
+	if err := authorizeSendableConversation(conv, sender); err != nil {
+		t.Fatalf("expected active member allowed, got %v", err)
+	}
+	if err := authorizeSendableConversation(conv, bson.NewObjectID()); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected forbidden for non-member, got %v", err)
+	}
+	conv.Active = &inactive
+	if err := authorizeSendableConversation(conv, sender); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected forbidden for inactive group send, got %v", err)
+	}
+}
+
+func TestSendTextMessageToGroup(t *testing.T) {
+	t.Parallel()
+
+	sender := bson.NewObjectID()
+	member := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	active := true
+	store := &fakeChatStore{
+		conv: &model.Conversation{
+			ID:           conversationID,
+			Type:         model.ConversationTypeGroup,
+			Participants: []bson.ObjectID{sender, member},
+			Members: []model.GroupMember{
+				{UserID: sender, Role: model.GroupRoleAdmin, JoinedAt: time.Now().UTC()},
+				{UserID: member, Role: model.GroupRoleMember, JoinedAt: time.Now().UTC()},
+			},
+			Active: &active,
+		},
+	}
+	svc := newServiceWithDeps(store, nil)
+	got, err := svc.SendTextMessage(t.Context(), SendTextInput{
+		SenderID:       sender,
+		ConversationID: conversationID.Hex(),
+		Content:        "hello group",
+	})
+	if err != nil {
+		t.Fatalf("SendTextMessage: %v", err)
+	}
+	if got.ReceiverID != "" {
+		t.Fatalf("group message must omit receiver_id, got %q", got.ReceiverID)
+	}
+	if store.saved == nil || !store.saved.ReceiverID.IsZero() {
+		t.Fatal("expected group message saved without receiver_id")
+	}
+	if store.lastMessage.IsZero() {
+		t.Fatal("expected last_message_at update")
+	}
+}
+
+func TestCreateGroupRejectsInvalidName(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{}
+	_, err := svc.CreateGroup(t.Context(), CreateGroupInput{
+		CreatorID: bson.NewObjectID(),
+		Name:      "  ",
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestCreateGroupRejectsCreatorInMemberIDs(t *testing.T) {
+	t.Parallel()
+
+	creator := bson.NewObjectID()
+	svc := &Service{}
+	_, err := svc.CreateGroup(t.Context(), CreateGroupInput{
+		CreatorID: creator,
+		Name:      "Trip",
+		MemberIDs: []string{creator.Hex()},
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestLeaveGroupPromotesEarliestMember(t *testing.T) {
+	t.Parallel()
+
+	admin := bson.NewObjectID()
+	early := bson.NewObjectID()
+	late := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	active := true
+	now := time.Now().UTC()
+	store := &fakeChatStore{
+		conv: &model.Conversation{
+			ID:           conversationID,
+			Type:         model.ConversationTypeGroup,
+			Name:         "Trip",
+			CreatedBy:    admin,
+			Participants: []bson.ObjectID{admin, early, late},
+			Members: []model.GroupMember{
+				{UserID: admin, Role: model.GroupRoleAdmin, JoinedAt: now.Add(-3 * time.Hour)},
+				{UserID: early, Role: model.GroupRoleMember, JoinedAt: now.Add(-2 * time.Hour)},
+				{UserID: late, Role: model.GroupRoleMember, JoinedAt: now.Add(-1 * time.Hour)},
+			},
+			Active: &active,
+		},
+	}
+	svc := newServiceWithDeps(store, nil)
+	got, err := svc.LeaveGroup(t.Context(), LeaveGroupInput{
+		ActorID:        admin,
+		ConversationID: conversationID.Hex(),
+	})
+	if err != nil {
+		t.Fatalf("LeaveGroup: %v", err)
+	}
+	// Soft-leave keeps all participants so the thread stays in the leaver's inbox.
+	if len(got.Participants) != 3 {
+		t.Fatalf("expected 3 participants after soft leave, got %d", len(got.Participants))
+	}
+	if got.CanMessage {
+		t.Fatal("expected can_message false for leaver")
+	}
+	foundAdmin := false
+	for _, m := range got.Members {
+		if m.UserID == admin.Hex() && m.LeftAt == nil {
+			t.Fatal("expected admin marked left")
+		}
+		if m.UserID == early.Hex() && m.Role == model.GroupRoleAdmin && m.LeftAt == nil {
+			foundAdmin = true
+		}
+		if m.UserID == late.Hex() && m.Role == model.GroupRoleAdmin {
+			t.Fatal("later member should not be auto-promoted")
+		}
+	}
+	if !foundAdmin {
+		t.Fatal("expected earliest remaining member promoted to admin")
+	}
+}
+
+func TestLeaveGroupIdempotentWhenAlreadyLeft(t *testing.T) {
+	t.Parallel()
+
+	admin := bson.NewObjectID()
+	leaver := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	active := true
+	leftAt := time.Now().UTC()
+	store := &fakeChatStore{
+		conv: &model.Conversation{
+			ID:           conversationID,
+			Type:         model.ConversationTypeGroup,
+			Name:         "Trip",
+			CreatedBy:    admin,
+			Participants: []bson.ObjectID{admin, leaver},
+			Members: []model.GroupMember{
+				{UserID: admin, Role: model.GroupRoleAdmin, JoinedAt: leftAt.Add(-time.Hour)},
+				{UserID: leaver, Role: model.GroupRoleMember, JoinedAt: leftAt.Add(-time.Hour), LeftAt: &leftAt},
+			},
+			Active: &active,
+		},
+	}
+	svc := newServiceWithDeps(store, nil)
+	got, err := svc.LeaveGroup(t.Context(), LeaveGroupInput{
+		ActorID:        leaver,
+		ConversationID: conversationID.Hex(),
+	})
+	if err != nil {
+		t.Fatalf("LeaveGroup should be idempotent, got %v", err)
+	}
+	if got.CanMessage {
+		t.Fatal("expected can_message false for already-left member")
+	}
+}
+
+func TestAuthorizeSendableConversationRejectsLeftMember(t *testing.T) {
+	t.Parallel()
+
+	leftUser := bson.NewObjectID()
+	activeUser := bson.NewObjectID()
+	active := true
+	leftAt := time.Now().UTC()
+	conv := &model.Conversation{
+		Type:         model.ConversationTypeGroup,
+		Participants: []bson.ObjectID{leftUser, activeUser},
+		Members: []model.GroupMember{
+			{UserID: leftUser, Role: model.GroupRoleMember, JoinedAt: leftAt.Add(-time.Hour), LeftAt: &leftAt},
+			{UserID: activeUser, Role: model.GroupRoleAdmin, JoinedAt: leftAt.Add(-time.Hour)},
+		},
+		Active: &active,
+	}
+	if err := authorizeSendableConversation(conv, leftUser); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected forbidden for left member, got %v", err)
+	}
+	if err := authorizeSendableConversation(conv, activeUser); err != nil {
+		t.Fatalf("expected active member allowed, got %v", err)
+	}
+	if err := authorizeConversationAccess(conv, leftUser); err != nil {
+		t.Fatalf("expected history access for left member, got %v", err)
+	}
+}
+
+func TestValidateGroupMessagesForRead(t *testing.T) {
+	t.Parallel()
+
+	reader := bson.NewObjectID()
+	sender := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	msgs := []model.Message{{
+		ID:             bson.NewObjectID(),
+		ConversationID: conversationID,
+		SenderID:       sender,
+		Status:         model.MessageStatusSent,
+	}}
+	ids, err := validateGroupMessagesForRead(reader, conversationID, msgs)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != sender.Hex() {
+		t.Fatalf("unexpected sender ids: %+v", ids)
+	}
+
+	_, err = validateGroupMessagesForRead(sender, conversationID, msgs)
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected forbidden marking own message, got %v", err)
+	}
+}
+
+func TestConversationGroupHelpers(t *testing.T) {
+	t.Parallel()
+
+	admin := bson.NewObjectID()
+	member := bson.NewObjectID()
+	active := true
+	conv := &model.Conversation{
+		Type: model.ConversationTypeGroup,
+		Members: []model.GroupMember{
+			{UserID: admin, Role: model.GroupRoleAdmin},
+			{UserID: member, Role: model.GroupRoleMember},
+		},
+		Active: &active,
+	}
+	if !conv.IsAdmin(admin) || conv.IsAdmin(member) {
+		t.Fatal("admin role detection failed")
+	}
+	if !conv.IsActive() {
+		t.Fatal("expected active group")
+	}
+	inactive := false
+	conv.Active = &inactive
+	if conv.IsActive() {
+		t.Fatal("expected inactive group")
+	}
+}

@@ -25,23 +25,33 @@ The existing architecture document in `docs/reference/architecture-document-en.m
 
 ## 3. Regional Architecture
 
-The system will support multiple geographical regions.
+### Current infrastructure (today)
 
-Planned regions from the existing architecture:
+- **One** Go backend server, deployed in **Singapore**.
+- **One** MongoDB database.
+- Redis for presence / cache.
+- One-to-one and group chat already implemented.
+- WebSocket for real-time application communication.
+
+These are **regional** backend deployments (country/area PoPs), **not** one server per every user country.
+
+### Planned backend deployment regions
+
+Near-term planned regional backends:
 
 - China (CN)
 - Singapore (SG)
 - Middle East (ME)
-- United States (US)
-- Latin America (LATAM)
 
-The initial deployment is expected to start with three regions.
+The older architecture reference also mentioned United States (US) and Latin America (LATAM); those are **not** part of the current near-term deployment plan unless reconfirmed.
 
-Each region will have its own backend deployment, configuration and regional database.
+Each future region will have its own backend deployment, configuration and regional database.
 
 The same Go codebase should be deployable across different regions.
 
 Regional services must communicate securely when cross-region operations are required.
+
+**Important:** A Go backend **region** (where the API process runs) is not the same thing as a LiveKit **media** region or project. See §10.
 
 ## 4. Main Backend Components
 
@@ -100,12 +110,13 @@ Authentication rules:
 
 ### 4.5 Live Server
 
-- Integrate LiveKit.
-- Voice calls.
-- Video calls.
-- Live streaming rooms.
-- Live room management.
-- Generate and validate LiveKit access tokens.
+- Integrate LiveKit for voice calls, video calls, and live streaming (see §10).
+- Classify calls as **local** or **international** (logical categories by participant countries).
+- **Now:** use one LiveKit Cloud project for both call types.
+- **Later (if required):** select among multiple LiveKit configurations using configurable country/routing rules — do not implement multi-project routing yet.
+- Manage call and live-room lifecycle, authZ, and WebSocket call notifications.
+- Generate secure LiveKit participant tokens on the Go backend.
+- Keep LiveKit API keys and secrets on the backend only.
 
 ### 4.6 Resource Server
 
@@ -263,17 +274,117 @@ HTTP APIs will handle sending messages, retrieving message history and other bus
 
 ## 10. Voice, Video and Live Streaming
 
-LiveKit will replace Agora from the previous implementation.
+LiveKit replaces Agora from the previous implementation.
 
-The backend will:
+Pakistan / China / Singapore examples below illustrate **logical call types** and participant countries. They are **not** a requirement to stand up a LiveKit project per country, and they are separate from the planned backend regions **CN / SG / ME** (§3).
 
-- Generate LiveKit access tokens.
-- Manage room creation and access.
-- Validate room permissions.
-- Handle meeting and live-room business logic.
-- Manage room lifecycle and user access.
+### 10.1 Logical call types (product)
 
-Actual audio/video media transmission will be handled by LiveKit.
+IUQT calling has two **logical** types. These categories matter for product/billing/permissions and future routing — they do **not** automatically require separate LiveKit projects.
+
+#### A. Local calling
+
+- Users calling within the **same country**.
+- Example: Pakistan user calling another Pakistan user.
+
+#### B. International calling
+
+- Users calling users in **different countries**.
+- Example: Pakistan user calling a China user.
+
+### 10.2 Architecture principles
+
+- **Go backend region ≠ LiveKit media region.** Hosting the API in Singapore does **not** mean all media must “run through Singapore.”
+- A **single** Go backend can connect to **multiple** LiveKit projects/deployments (future).
+- **Multiple** Go backends can share the **same** LiveKit project.
+- **One** LiveKit project can serve users from **many** countries.
+- **Local** and **international** are logical call categories; they do **not** automatically require separate LiveKit projects.
+- Future country→LiveKit mapping and routing rules must be **configurable**, not hardcoded.
+- Do **not** automatically create one LiveKit project per backend server or per country.
+- Do **not** confuse LiveKit **project data region** with **media server location** / edge routing.
+
+### 10.3 Current implementation plan (NOW)
+
+Infrastructure today: one Singapore Go backend, one MongoDB, Redis presence, existing private/group chat + WebSocket (§3).
+
+For the **initial** LiveKit integration:
+
+- Create/use **one LiveKit Cloud project**.
+- Use that **same** project for **both** local and international calls.
+- Configure **one** Server URL, API Key, and API Secret (held only on the Go backend).
+- Go backend generates secure participant tokens.
+- LiveKit handles actual audio/video communication.
+- Go backend handles authentication, authorization, call lifecycle, and WebSocket call notifications.
+- Classify each call as local or international from participant countries for business logic — **but both types use the same LiveKit credentials**.
+
+Do **not** create separate LiveKit projects for different countries now.
+
+Do **not** implement country-specific LiveKit project routing now.
+
+#### NOW — same LiveKit project for all examples
+
+| Caller → callee | Logical type | LiveKit project (NOW) |
+|-----------------|--------------|------------------------|
+| Pakistan → Pakistan | Local | Current single LiveKit Cloud project |
+| Pakistan → China | International | Same project |
+| China → China | Local | Same project |
+| Singapore → Middle East | International | Same project |
+
+LiveKit Cloud has globally distributed media infrastructure. Exact media routing, availability, and data-residency options must still be checked against LiveKit’s supported deployment options (see §10.6) — hosting the Go API in Singapore alone does not define where media edges terminate.
+
+Responsibility split (NOW):
+
+| Layer | Responsibility |
+|-------|----------------|
+| Go backend | AuthN/AuthZ, country permissions, call lifecycle, logical local/international classification, mint tokens with the single LiveKit config, WebSocket notifications |
+| LiveKit Cloud | Audio/video media for the call |
+| Client | Connect using token + server URL returned by the backend; never hold LiveKit API secrets |
+
+No LiveKit call APIs, tokens, or credentials are implemented in this codebase yet. Do not start LiveKit implementation until explicitly requested.
+
+### 10.4 Future regional expansion plan (LATER)
+
+When IUQT expands with additional backends in **China, Singapore, and Middle East**, evaluate whether **separate** local LiveKit infrastructure is actually required.
+
+Possible future setup (**only if required** — not automatic):
+
+- China local LiveKit, if required.
+- Singapore local LiveKit, if required.
+- Middle East local LiveKit, if required.
+- A separate international LiveKit path, if required.
+
+The number of LiveKit projects/deployments will depend on real needs such as:
+
+- Local media hosting / latency.
+- Regulatory / data-residency requirements.
+- LiveKit infrastructure availability and options.
+
+If separate configurations become necessary, the Go backend should select the appropriate LiveKit configuration from the participants’ countries and **approved, configurable** calling-routing rules.
+
+Keep this future possibility in mind when designing config shapes later; **do not implement multi-project selection now**.
+
+### 10.5 Corrected earlier assumptions
+
+Earlier notes that implied **separate LiveKit infrastructure for local vs international must exist from day one**, or that **one shared project is definitely insufficient**, are **superseded**.
+
+- **NOW:** one LiveKit Cloud project is the approved plan for both logical call types.
+- **LATER:** split only after evaluating CN / SG / ME expansion needs — not one project per country or per backend by default.
+- Pakistan/China examples are **illustrative**, not a mandate to provision PK- or CN-specific LiveKit now.
+- Backend regions remain **CN / SG / ME** (plus today’s single SG deploy); user countries are a separate dimension.
+
+### 10.6 Unconfirmed decisions (manager / ops approval)
+
+Still open — do not invent answers or lock architecture prematurely:
+
+- Exact LiveKit Cloud plan, project settings, and which LiveKit media / data-residency options meet IUQT requirements.
+- Whether self-hosted LiveKit (or a Cloud + self-hosted mix) is needed later for any region (especially China).
+- Whether CN / SG / ME expansion actually requires separate local LiveKit deployments.
+- Whether international calling needs its own LiveKit project later, or continues on a shared project.
+- Concrete configurable routing tables (country pairs → LiveKit config id) when multi-config exists.
+- Live streaming rooms: same LiveKit project as 1:1/group calls or separate.
+- Credential storage / rotation details for the single project (and later multi-config) on one vs many backends.
+
+Do not create LiveKit projects or credentials from this documentation task. Do not implement LiveKit code until explicitly asked.
 
 ## 11. Regional Infrastructure
 
@@ -290,6 +401,8 @@ Each regional deployment should support the required services:
 
 Services should be designed so they can be independently maintained and scaled when required.
 
+LiveKit does **not** map 1:1 to each backend region. Today one Singapore backend will use **one** LiveKit Cloud project for all calls (§10.3). Future CN / SG / ME backends may share that project or use additional LiveKit deployments only if approved (§10.4).
+
 ## 12. Security Requirements
 
 - Secure authentication and authorization.
@@ -303,7 +416,7 @@ Services should be designed so they can be independently maintained and scaled w
 - Secure internal communication between regions.
 - Region-specific database credentials.
 - Secure environment configuration.
-- Never hardcode passwords, tokens or secrets.
+- Never hardcode passwords, tokens or secrets (including LiveKit API keys / secrets — backend only).
 - Validate user permissions on protected operations.
 
 ## 13. Development Rules
@@ -347,16 +460,20 @@ The goal is to rebuild IUQT from scratch while preserving the intended architect
 
 ## 15. Requirements Still Requiring Confirmation
 
-- Exact initial deployment regions.
-- Final regional routing behavior and exceptions.
+- Final regional routing behavior and exceptions for CN / SG / ME backends.
 - MongoDB regional database and synchronization design.
 - Global identity routing directory storage and implementation.
 - SMS provider selection and configuration for production OTP.
 - Payment and credit business rules.
 - Cloudinary deployment, account configuration, and media delivery details.
 - Final separation of backend services and deployment processes.
-- LiveKit deployment and configuration.
 - Flutter API integration details.
+
+### LiveKit (see §10)
+
+**Documented current plan (NOW):** one LiveKit Cloud project; logical local vs international call types; same credentials for both; backend mints tokens; no country-specific LiveKit routing yet.
+
+**Still unconfirmed (LATER / ops):** whether CN / SG / ME need separate local LiveKit; whether international needs its own project; Cloud vs self-hosted mix; media routing / data-residency fit; live streaming vs calls project layout; multi-config routing tables. Details in §10.6.
 
 Do not make permanent architectural decisions about these unresolved points without confirmation.
 

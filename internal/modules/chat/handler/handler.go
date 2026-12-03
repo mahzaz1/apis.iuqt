@@ -45,6 +45,28 @@ type markReadBody struct {
 	MessageIDs []string `json:"message_ids"`
 }
 
+type createGroupBody struct {
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	ImageMediaID string   `json:"image_media_id"`
+	MemberIDs    []string `json:"member_ids"`
+}
+
+type updateGroupBody struct {
+	Name         *string `json:"name"`
+	Description  *string `json:"description"`
+	ImageMediaID *string `json:"image_media_id"`
+	ClearImage   bool    `json:"clear_image"`
+}
+
+type addMembersBody struct {
+	MemberIDs []string `json:"member_ids"`
+}
+
+type setRoleBody struct {
+	Role string `json:"role"`
+}
+
 // RegisterRoutes mounts authenticated chat routes on the mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/chat/conversations", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListConversations)))
@@ -54,6 +76,15 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/media", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMediaMessage)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/read", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.MarkRead)))
 	mux.Handle("GET /api/v1/chat/unread-count", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetUnreadCount)))
+
+	mux.Handle("POST /api/v1/chat/groups", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.CreateGroup)))
+	mux.Handle("GET /api/v1/chat/groups/{conversation_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetGroup)))
+	mux.Handle("PATCH /api/v1/chat/groups/{conversation_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.UpdateGroup)))
+	mux.Handle("POST /api/v1/chat/groups/{conversation_id}/members", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.AddGroupMembers)))
+	mux.Handle("DELETE /api/v1/chat/groups/{conversation_id}/members/{user_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.RemoveGroupMember)))
+	mux.Handle("POST /api/v1/chat/groups/{conversation_id}/leave", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.LeaveGroup)))
+	mux.Handle("POST /api/v1/chat/groups/{conversation_id}/members/{user_id}/role", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SetGroupMemberRole)))
+
 	mux.HandleFunc("GET /api/v1/chat/ws", h.ServeWS)
 }
 
@@ -226,16 +257,181 @@ func (h *Handler) GetUnreadCount(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, result)
 }
 
+// CreateGroup creates a new group conversation.
+func (h *Handler) CreateGroup(w http.ResponseWriter, r *http.Request) {
+	creatorID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req createGroupBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	result, err := h.service.CreateGroup(r.Context(), service.CreateGroupInput{
+		CreatorID:    creatorID,
+		Name:         req.Name,
+		Description:  req.Description,
+		ImageMediaID: req.ImageMediaID,
+		MemberIDs:    req.MemberIDs,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyGroupEvent(appws.EventGroupUpdated, result, nil)
+	utils.JSON(w, http.StatusCreated, result)
+}
+
+// GetGroup returns group details for an active member.
+func (h *Handler) GetGroup(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.GetGroup(r.Context(), userID, r.PathValue("conversation_id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// UpdateGroup updates group metadata.
+func (h *Handler) UpdateGroup(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req updateGroupBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	result, err := h.service.UpdateGroup(r.Context(), service.UpdateGroupInput{
+		ActorID:        actorID,
+		ConversationID: r.PathValue("conversation_id"),
+		Name:           req.Name,
+		Description:    req.Description,
+		ImageMediaID:   req.ImageMediaID,
+		ClearImage:     req.ClearImage,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyGroupEvent(appws.EventGroupUpdated, result, nil)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// AddGroupMembers adds members to a group.
+func (h *Handler) AddGroupMembers(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req addMembersBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	result, err := h.service.AddGroupMembers(r.Context(), service.GroupMembersInput{
+		ActorID:        actorID,
+		ConversationID: r.PathValue("conversation_id"),
+		MemberIDs:      req.MemberIDs,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyGroupEvent(appws.EventGroupMemberAdded, result, nil)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// RemoveGroupMember removes a member from a group.
+func (h *Handler) RemoveGroupMember(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	removedUserID := r.PathValue("user_id")
+	result, err := h.service.RemoveGroupMember(r.Context(), service.GroupMemberActionInput{
+		ActorID:        actorID,
+		ConversationID: r.PathValue("conversation_id"),
+		UserID:         removedUserID,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyGroupEvent(appws.EventGroupMemberRemoved, result, []string{removedUserID})
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// LeaveGroup lets the authenticated user leave a group.
+func (h *Handler) LeaveGroup(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.LeaveGroup(r.Context(), service.LeaveGroupInput{
+		ActorID:        actorID,
+		ConversationID: r.PathValue("conversation_id"),
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyGroupEvent(appws.EventGroupMemberLeft, result, []string{actorID.Hex()})
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// SetGroupMemberRole promotes or demotes a member.
+func (h *Handler) SetGroupMemberRole(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req setRoleBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	result, err := h.service.SetGroupMemberRole(r.Context(), service.GroupMemberActionInput{
+		ActorID:        actorID,
+		ConversationID: r.PathValue("conversation_id"),
+		UserID:         r.PathValue("user_id"),
+		Role:           req.Role,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyGroupEvent(appws.EventGroupUpdated, result, nil)
+	utils.JSON(w, http.StatusOK, result)
+}
+
 func (h *Handler) notifyReadReceipt(result *service.ReadReceipt) {
 	if h.hub == nil || result == nil || len(result.MessageIDs) == 0 {
 		return
 	}
-	env, err := appws.NewDataEnvelope(appws.EventMessageRead, map[string]any{
+	data := map[string]any{
 		"conversation_id": result.ConversationID,
 		"message_ids":     result.MessageIDs,
 		"read_at":         result.ReadAt,
 		"unread_count":    result.UnreadCount,
-	})
+	}
+	if result.UserID != "" {
+		data["user_id"] = result.UserID
+	}
+	env, err := appws.NewDataEnvelope(appws.EventMessageRead, data)
 	if err != nil {
 		return
 	}
@@ -243,15 +439,56 @@ func (h *Handler) notifyReadReceipt(result *service.ReadReceipt) {
 	if err != nil {
 		return
 	}
-	if result.SenderID != "" {
-		if senderID, err := bson.ObjectIDFromHex(result.SenderID); err == nil {
-			_ = h.hub.SendToUser(senderID, payload)
+	notified := map[string]struct{}{}
+	notify := func(raw string) {
+		if raw == "" {
+			return
+		}
+		if _, ok := notified[raw]; ok {
+			return
+		}
+		if oid, err := bson.ObjectIDFromHex(raw); err == nil {
+			_ = h.hub.SendToUser(oid, payload)
+			notified[raw] = struct{}{}
 		}
 	}
-	if result.ReaderID != "" {
-		if readerID, err := bson.ObjectIDFromHex(result.ReaderID); err == nil {
-			_ = h.hub.SendToUser(readerID, payload)
+	notify(result.SenderID)
+	for _, id := range result.SenderIDs {
+		notify(id)
+	}
+	notify(result.ReaderID)
+}
+
+func (h *Handler) notifyGroupEvent(eventType string, group *service.GroupResponse, extraUserIDs []string) {
+	if h.hub == nil || group == nil {
+		return
+	}
+	env, err := appws.NewDataEnvelope(eventType, group)
+	if err != nil {
+		return
+	}
+	payload, err := appws.EncodeEnvelope(env)
+	if err != nil {
+		return
+	}
+	notified := map[string]struct{}{}
+	notify := func(raw string) {
+		if raw == "" {
+			return
 		}
+		if _, ok := notified[raw]; ok {
+			return
+		}
+		if oid, err := bson.ObjectIDFromHex(raw); err == nil {
+			_ = h.hub.SendToUser(oid, payload)
+			notified[raw] = struct{}{}
+		}
+	}
+	for _, id := range group.Participants {
+		notify(id)
+	}
+	for _, id := range extraUserIDs {
+		notify(id)
 	}
 }
 

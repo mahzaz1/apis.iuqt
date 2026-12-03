@@ -225,7 +225,9 @@ Config: `RELAY_PEER_REGIONS` (im-core + relay-worker). Leaf templates: `runing_s
 
 ## 7. Real-time audio/video (no self-hosted media servers)
 
-IUQT does **not** deploy SFU/MCU servers; all media is **Agora**.
+> **New IUQT stack (supersedes this section’s Agora choice):** media is **LiveKit**, not Agora. Product keeps **local** (same-country) vs **international** (cross-country) as **logical** call types. **NOW:** one LiveKit Cloud project for both types; Go backend mints tokens. **LATER:** evaluate extra LiveKit deployments for CN / SG / ME only if required — not one project per country or backend by default. Backend region ≠ LiveKit media region. Full plan: [`docs/PROJECT_CONTEXT.md`](../PROJECT_CONTEXT.md) §10. Agora details below remain historical reference for the previous project only.
+
+IUQT does **not** deploy SFU/MCU servers; all media is **Agora** (previous project).
 
 ### 7.1 Two room kinds
 

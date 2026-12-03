@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	conversationsCollection = "conversations"
-	messagesCollection      = "messages"
+	conversationsCollection   = "conversations"
+	messagesCollection        = "messages"
+	messageReceiptsCollection = "message_receipts"
 )
 
 var (
@@ -36,18 +37,20 @@ type FriendshipChecker interface {
 
 // Repository provides MongoDB access for conversation and message data.
 type Repository struct {
-	conversations *mongo.Collection
-	messages      *mongo.Collection
-	friends       FriendshipChecker
+	conversations   *mongo.Collection
+	messages        *mongo.Collection
+	messageReceipts *mongo.Collection
+	friends         FriendshipChecker
 }
 
 // New creates a chat repository bound to the given database.
 // friends may be a *friendsrepo.Repository (or any FriendshipChecker).
 func New(db *mongo.Database, friends FriendshipChecker) *Repository {
 	return &Repository{
-		conversations: db.Collection(conversationsCollection),
-		messages:      db.Collection(messagesCollection),
-		friends:       friends,
+		conversations:   db.Collection(conversationsCollection),
+		messages:        db.Collection(messagesCollection),
+		messageReceipts: db.Collection(messageReceiptsCollection),
+		friends:         friends,
 	}
 }
 
@@ -161,6 +164,56 @@ func (r *Repository) EnsureIndexes(ctx context.Context) error {
 		return fmt.Errorf("ensure messages media_id index: %w", err)
 	}
 
+	_, err = r.conversations.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "type", Value: 1},
+			{Key: "active", Value: 1},
+			{Key: "participants", Value: 1},
+			{Key: "last_message_at", Value: -1},
+		},
+		Options: options.Index().SetName("idx_conversations_group_active_participants"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure conversations group active participants index: %w", err)
+	}
+
+	_, err = r.messageReceipts.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "message_id", Value: 1},
+			{Key: "user_id", Value: 1},
+		},
+		Options: options.Index().
+			SetUnique(true).
+			SetName("uniq_message_receipt_user"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure message receipts unique index: %w", err)
+	}
+
+	_, err = r.messageReceipts.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "conversation_id", Value: 1},
+			{Key: "user_id", Value: 1},
+			{Key: "status", Value: 1},
+		},
+		Options: options.Index().SetName("idx_receipts_conversation_user_status"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure message receipts conversation user status index: %w", err)
+	}
+
+	_, err = r.messageReceipts.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "user_id", Value: 1},
+			{Key: "status", Value: 1},
+			{Key: "created_at", Value: -1},
+		},
+		Options: options.Index().SetName("idx_receipts_user_status_created"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure message receipts user status created index: %w", err)
+	}
+
 	return nil
 }
 
@@ -261,12 +314,39 @@ func (r *Repository) FindConversationByID(ctx context.Context, id bson.ObjectID)
 	return &conv, nil
 }
 
-// ListConversationsByUser returns private conversations involving the user, newest activity first.
-// Sort is stable: last_message_at, then updated_at, created_at, and _id as tiebreakers.
+// ListConversationsByUser returns private and group conversations for the user,
+// including groups the user left/was removed from (same visibility pattern as
+// unfriended private chats). Newest activity first.
+//
+// Group visibility matches any of:
+//   - participants contains user (soft-leave keeps this)
+//   - members.user_id contains user (including left_at set)
+//   - user sent messages or has receipts in that group (repairs pre-soft-leave hard removes)
 func (r *Repository) ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64) ([]model.Conversation, int64, error) {
+	touchedGroupIDs, err := r.findGroupIDsTouchedByUser(ctx, userID)
+	if err != nil {
+		return nil, 0, err
+	}
+
 	filter := bson.M{
-		"participants": userID,
-		"type":         model.ConversationTypePrivate,
+		"$or": []bson.M{
+			{
+				"type":         model.ConversationTypePrivate,
+				"participants": userID,
+			},
+			{
+				"type":         model.ConversationTypeGroup,
+				"participants": userID,
+			},
+			{
+				"type":            model.ConversationTypeGroup,
+				"members.user_id": userID,
+			},
+			{
+				"type": model.ConversationTypeGroup,
+				"_id":  bson.M{"$in": touchedGroupIDs},
+			},
+		},
 	}
 
 	total, err := r.conversations.CountDocuments(ctx, filter)
@@ -305,6 +385,137 @@ func (r *Repository) ListConversationsByUser(ctx context.Context, userID bson.Ob
 		items = []model.Conversation{}
 	}
 	return items, total, nil
+}
+
+// findGroupIDsTouchedByUser returns group conversation IDs the user sent to or
+// received receipts for. Used to keep hard-removed former members' threads visible.
+func (r *Repository) findGroupIDsTouchedByUser(ctx context.Context, userID bson.ObjectID) ([]bson.ObjectID, error) {
+	seen := map[string]bson.ObjectID{}
+
+	msgCur, err := r.messages.Find(ctx, bson.M{"sender_id": userID}, options.Find().
+		SetProjection(bson.M{"conversation_id": 1}))
+	if err != nil {
+		return nil, fmt.Errorf("find messages for group access: %w", err)
+	}
+	defer msgCur.Close(ctx)
+	for msgCur.Next(ctx) {
+		var row struct {
+			ConversationID bson.ObjectID `bson:"conversation_id"`
+		}
+		if err := msgCur.Decode(&row); err != nil {
+			return nil, fmt.Errorf("decode message conversation id: %w", err)
+		}
+		seen[row.ConversationID.Hex()] = row.ConversationID
+	}
+	if err := msgCur.Err(); err != nil {
+		return nil, fmt.Errorf("iterate message conversation ids: %w", err)
+	}
+
+	rcptCur, err := r.messageReceipts.Find(ctx, bson.M{"user_id": userID}, options.Find().
+		SetProjection(bson.M{"conversation_id": 1}))
+	if err != nil {
+		return nil, fmt.Errorf("find receipts for group access: %w", err)
+	}
+	defer rcptCur.Close(ctx)
+	for rcptCur.Next(ctx) {
+		var row struct {
+			ConversationID bson.ObjectID `bson:"conversation_id"`
+		}
+		if err := rcptCur.Decode(&row); err != nil {
+			return nil, fmt.Errorf("decode receipt conversation id: %w", err)
+		}
+		seen[row.ConversationID.Hex()] = row.ConversationID
+	}
+	if err := rcptCur.Err(); err != nil {
+		return nil, fmt.Errorf("iterate receipt conversation ids: %w", err)
+	}
+
+	out := make([]bson.ObjectID, 0, len(seen))
+	for _, id := range seen {
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+// UserTouchedGroup reports whether the user sent a message or has a receipt in the group.
+func (r *Repository) UserTouchedGroup(ctx context.Context, userID, conversationID bson.ObjectID) (bool, error) {
+	err := r.messages.FindOne(ctx, bson.M{
+		"conversation_id": conversationID,
+		"sender_id":       userID,
+	}).Err()
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, mongo.ErrNoDocuments) {
+		return false, fmt.Errorf("find group message by sender: %w", err)
+	}
+
+	err = r.messageReceipts.FindOne(ctx, bson.M{
+		"conversation_id": conversationID,
+		"user_id":         userID,
+	}).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find group receipt by user: %w", err)
+	}
+	return true, nil
+}
+
+// EnsureSoftLeftGroupMember restores a former member onto participants/members with left_at set.
+// Idempotent when the user is already present.
+func (r *Repository) EnsureSoftLeftGroupMember(ctx context.Context, conversationID, userID bson.ObjectID) (*model.Conversation, error) {
+	conv, err := r.FindConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil || conv.Type != model.ConversationTypeGroup {
+		return nil, ErrConversationNotFound
+	}
+	if conv.IsActiveMember(userID) {
+		return conv, nil
+	}
+
+	now := time.Now().UTC()
+	participants := append([]bson.ObjectID{}, conv.Participants...)
+	if !containsObjectID(participants, userID) {
+		participants = append(participants, userID)
+	}
+
+	members := append([]model.GroupMember{}, conv.Members...)
+	found := false
+	for i := range members {
+		if members[i].UserID == userID {
+			if members[i].LeftAt == nil {
+				ts := now
+				members[i].LeftAt = &ts
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		ts := now
+		members = append(members, model.GroupMember{
+			UserID:   userID,
+			Role:     model.GroupRoleMember,
+			JoinedAt: now,
+			LeftAt:   &ts,
+		})
+	}
+
+	active := conv.IsActive()
+	return r.ReplaceGroupMembership(ctx, conversationID, participants, members, active)
+}
+
+func containsObjectID(ids []bson.ObjectID, target bson.ObjectID) bool {
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
 }
 
 // FindLatestMessagesByConversationIDs returns the newest message for each conversation ID.
@@ -653,8 +864,8 @@ func (r *Repository) MarkMessagesRead(
 	return updatedIDs, nil
 }
 
-// HasSharedMediaMessage reports whether mediaID appears on a message where userID
-// is the sender or receiver. Used for secure media retrieval authorization.
+// HasSharedMediaMessage reports whether mediaID appears on a message the user may access:
+// private sender/receiver, or a message in a conversation where the user is an active participant.
 func (r *Repository) HasSharedMediaMessage(ctx context.Context, userID, mediaID bson.ObjectID) (bool, error) {
 	err := r.messages.FindOne(ctx, bson.M{
 		"media_id": mediaID,
@@ -663,13 +874,367 @@ func (r *Repository) HasSharedMediaMessage(ctx context.Context, userID, mediaID 
 			{"receiver_id": userID},
 		},
 	}).Err()
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return false, nil
+	if err == nil {
+		return true, nil
 	}
-	if err != nil {
+	if !errors.Is(err, mongo.ErrNoDocuments) {
 		return false, fmt.Errorf("find shared media message: %w", err)
 	}
-	return true, nil
+
+	// Group path: media on a message whose conversation currently includes the user.
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{"media_id": mediaID}}},
+		{{Key: "$lookup", Value: bson.M{
+			"from":         conversationsCollection,
+			"localField":   "conversation_id",
+			"foreignField": "_id",
+			"as":           "conv",
+		}}},
+		{{Key: "$unwind", Value: "$conv"}},
+		{{Key: "$match", Value: bson.M{
+			"conv.participants": userID,
+			"conv.type": bson.M{"$in": []string{
+				model.ConversationTypePrivate,
+				model.ConversationTypeGroup,
+			}},
+		}}},
+		{{Key: "$limit", Value: 1}},
+	}
+	cursor, err := r.messages.Aggregate(ctx, pipeline)
+	if err != nil {
+		return false, fmt.Errorf("aggregate shared media membership: %w", err)
+	}
+	defer cursor.Close(ctx)
+	if cursor.Next(ctx) {
+		return true, nil
+	}
+	if err := cursor.Err(); err != nil {
+		return false, fmt.Errorf("iterate shared media membership: %w", err)
+	}
+	return false, nil
+}
+
+// CreateGroupConversation inserts a new active group conversation.
+func (r *Repository) CreateGroupConversation(ctx context.Context, conv *model.Conversation) (*model.Conversation, error) {
+	if conv == nil {
+		return nil, fmt.Errorf("conversation is nil")
+	}
+	now := time.Now().UTC()
+	if conv.CreatedAt.IsZero() {
+		conv.CreatedAt = now
+	}
+	conv.UpdatedAt = now
+	conv.Type = model.ConversationTypeGroup
+	active := true
+	conv.Active = &active
+
+	result, err := r.conversations.InsertOne(ctx, conv)
+	if err != nil {
+		return nil, fmt.Errorf("insert group conversation: %w", err)
+	}
+	if oid, ok := result.InsertedID.(bson.ObjectID); ok {
+		conv.ID = oid
+	}
+	return conv, nil
+}
+
+// UpdateGroupMeta updates name, description, and/or image on an active group.
+func (r *Repository) UpdateGroupMeta(
+	ctx context.Context,
+	conversationID bson.ObjectID,
+	name *string,
+	description *string,
+	imageMediaID *bson.ObjectID,
+	clearImage bool,
+) (*model.Conversation, error) {
+	set := bson.M{"updated_at": time.Now().UTC()}
+	unset := bson.M{}
+	if name != nil {
+		set["name"] = *name
+	}
+	if description != nil {
+		set["description"] = *description
+	}
+	if clearImage {
+		unset["image_media_id"] = ""
+	} else if imageMediaID != nil {
+		set["image_media_id"] = *imageMediaID
+	}
+
+	update := bson.M{"$set": set}
+	if len(unset) > 0 {
+		update["$unset"] = unset
+	}
+
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	var updated model.Conversation
+	err := r.conversations.FindOneAndUpdate(ctx, bson.M{
+		"_id":  conversationID,
+		"type": model.ConversationTypeGroup,
+		"$or": []bson.M{
+			{"active": true},
+			{"active": bson.M{"$exists": false}},
+		},
+	}, update, opts).Decode(&updated)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrConversationNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("update group meta: %w", err)
+	}
+	return &updated, nil
+}
+
+// ReplaceGroupMembership writes participants + members and optionally deactivates the group.
+func (r *Repository) ReplaceGroupMembership(
+	ctx context.Context,
+	conversationID bson.ObjectID,
+	participants []bson.ObjectID,
+	members []model.GroupMember,
+	active bool,
+) (*model.Conversation, error) {
+	now := time.Now().UTC()
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	var updated model.Conversation
+	err := r.conversations.FindOneAndUpdate(ctx, bson.M{
+		"_id":  conversationID,
+		"type": model.ConversationTypeGroup,
+	}, bson.M{
+		"$set": bson.M{
+			"participants": participants,
+			"members":      members,
+			"active":       active,
+			"updated_at":   now,
+		},
+	}, opts).Decode(&updated)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrConversationNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("replace group membership: %w", err)
+	}
+	return &updated, nil
+}
+
+// SaveGroupMessage inserts a group message (no receiver_id) and receipt rows for recipients.
+func (r *Repository) SaveGroupMessage(
+	ctx context.Context,
+	msg *model.Message,
+	recipientIDs []bson.ObjectID,
+) (*model.Message, error) {
+	if msg == nil {
+		return nil, fmt.Errorf("message is nil")
+	}
+	if msg.MessageType == "" {
+		msg.MessageType = model.MessageTypeText
+	}
+	if msg.Status == "" {
+		msg.Status = model.MessageStatusSent
+	}
+	msg.ReceiverID = bson.ObjectID{}
+	now := time.Now().UTC()
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = now
+	}
+	msg.UpdatedAt = now
+
+	result, err := r.messages.InsertOne(ctx, msg)
+	if err != nil {
+		return nil, fmt.Errorf("insert group message: %w", err)
+	}
+	if oid, ok := result.InsertedID.(bson.ObjectID); ok {
+		msg.ID = oid
+	}
+
+	if len(recipientIDs) == 0 {
+		return msg, nil
+	}
+
+	docs := make([]any, 0, len(recipientIDs))
+	for _, userID := range recipientIDs {
+		docs = append(docs, model.MessageReceipt{
+			MessageID:      msg.ID,
+			ConversationID: msg.ConversationID,
+			UserID:         userID,
+			Status:         model.MessageStatusSent,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		})
+	}
+	if _, err := r.messageReceipts.InsertMany(ctx, docs); err != nil {
+		return nil, fmt.Errorf("insert group message receipts: %w", err)
+	}
+	return msg, nil
+}
+
+// MarkGroupReceiptDelivered upgrades one user's receipt from sent to delivered.
+func (r *Repository) MarkGroupReceiptDelivered(
+	ctx context.Context,
+	messageID, userID bson.ObjectID,
+	deliveredAt time.Time,
+) (*model.MessageReceipt, bool, error) {
+	deliveredAt = deliveredAt.UTC()
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	var updated model.MessageReceipt
+	err := r.messageReceipts.FindOneAndUpdate(ctx, bson.M{
+		"message_id": messageID,
+		"user_id":    userID,
+		"status":     model.MessageStatusSent,
+	}, bson.M{
+		"$set": bson.M{
+			"status":       model.MessageStatusDelivered,
+			"delivered_at": deliveredAt,
+			"updated_at":   deliveredAt,
+		},
+	}, opts).Decode(&updated)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("mark group receipt delivered: %w", err)
+	}
+	return &updated, true, nil
+}
+
+// MarkGroupReceiptsRead upgrades the reader's eligible receipts to read.
+func (r *Repository) MarkGroupReceiptsRead(
+	ctx context.Context,
+	conversationID, readerID bson.ObjectID,
+	messageIDs []bson.ObjectID,
+	readAt time.Time,
+) ([]bson.ObjectID, error) {
+	if len(messageIDs) == 0 {
+		return []bson.ObjectID{}, nil
+	}
+	readAt = readAt.UTC()
+	updatedIDs := make([]bson.ObjectID, 0, len(messageIDs))
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	for _, id := range messageIDs {
+		var updated model.MessageReceipt
+		err := r.messageReceipts.FindOneAndUpdate(ctx, bson.M{
+			"message_id":      id,
+			"conversation_id": conversationID,
+			"user_id":         readerID,
+			"status": bson.M{
+				"$in": []string{model.MessageStatusSent, model.MessageStatusDelivered},
+			},
+		}, bson.M{
+			"$set": bson.M{
+				"status":     model.MessageStatusRead,
+				"read_at":    readAt,
+				"updated_at": readAt,
+			},
+		}, opts).Decode(&updated)
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("mark group receipt read: %w", err)
+		}
+		updatedIDs = append(updatedIDs, updated.MessageID)
+	}
+	return updatedIDs, nil
+}
+
+// FindReceiptsByMessageIDsForUser returns the user's receipts for the given message IDs.
+func (r *Repository) FindReceiptsByMessageIDsForUser(
+	ctx context.Context,
+	userID bson.ObjectID,
+	messageIDs []bson.ObjectID,
+) (map[string]model.MessageReceipt, error) {
+	out := make(map[string]model.MessageReceipt, len(messageIDs))
+	if len(messageIDs) == 0 {
+		return out, nil
+	}
+	cursor, err := r.messageReceipts.Find(ctx, bson.M{
+		"user_id":    userID,
+		"message_id": bson.M{"$in": messageIDs},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("find receipts by message ids: %w", err)
+	}
+	defer cursor.Close(ctx)
+	for cursor.Next(ctx) {
+		var receipt model.MessageReceipt
+		if err := cursor.Decode(&receipt); err != nil {
+			return nil, fmt.Errorf("decode receipt: %w", err)
+		}
+		out[receipt.MessageID.Hex()] = receipt
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate receipts: %w", err)
+	}
+	return out, nil
+}
+
+// CountGroupUnreadByConversations returns unread group receipt counts for the user.
+func (r *Repository) CountGroupUnreadByConversations(
+	ctx context.Context,
+	userID bson.ObjectID,
+	conversationIDs []bson.ObjectID,
+) (map[string]int64, error) {
+	out := make(map[string]int64, len(conversationIDs))
+	if len(conversationIDs) == 0 {
+		return out, nil
+	}
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{
+			"user_id":         userID,
+			"conversation_id": bson.M{"$in": conversationIDs},
+			"status":          bson.M{"$ne": model.MessageStatusRead},
+		}}},
+		{{Key: "$group", Value: bson.M{
+			"_id":   "$conversation_id",
+			"count": bson.M{"$sum": 1},
+		}}},
+	}
+	cursor, err := r.messageReceipts.Aggregate(ctx, pipeline)
+	if err != nil {
+		return nil, fmt.Errorf("aggregate group unread by conversation: %w", err)
+	}
+	defer cursor.Close(ctx)
+	for cursor.Next(ctx) {
+		var row struct {
+			ID    bson.ObjectID `bson:"_id"`
+			Count int64         `bson:"count"`
+		}
+		if err := cursor.Decode(&row); err != nil {
+			return nil, fmt.Errorf("decode group unread count: %w", err)
+		}
+		out[row.ID.Hex()] = row.Count
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate group unread counts: %w", err)
+	}
+	return out, nil
+}
+
+// CountGroupUnreadTotal returns all unread group receipts for the user.
+func (r *Repository) CountGroupUnreadTotal(ctx context.Context, userID bson.ObjectID) (int64, error) {
+	total, err := r.messageReceipts.CountDocuments(ctx, bson.M{
+		"user_id": userID,
+		"status":  bson.M{"$ne": model.MessageStatusRead},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("count total group unread: %w", err)
+	}
+	return total, nil
+}
+
+// CountGroupUnreadInConversation returns unread group receipts for one conversation.
+func (r *Repository) CountGroupUnreadInConversation(
+	ctx context.Context,
+	userID, conversationID bson.ObjectID,
+) (int64, error) {
+	total, err := r.messageReceipts.CountDocuments(ctx, bson.M{
+		"user_id":         userID,
+		"conversation_id": conversationID,
+		"status":          bson.M{"$ne": model.MessageStatusRead},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("count group conversation unread: %w", err)
+	}
+	return total, nil
 }
 
 // Ensure friendsrepo is referenced so callers can pass *friendsrepo.Repository

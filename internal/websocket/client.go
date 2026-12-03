@@ -30,8 +30,10 @@ type ChatService interface {
 	SendVideoMessage(ctx context.Context, in service.SendVideoInput) (*service.MessageResponse, error)
 	SendAudioMessage(ctx context.Context, in service.SendAudioInput) (*service.MessageResponse, error)
 	MarkMessageDelivered(ctx context.Context, messageID string) (*service.DeliveredReceipt, error)
+	MarkGroupMessageDelivered(ctx context.Context, messageID string, userID bson.ObjectID) (*service.DeliveredReceipt, error)
 	MarkMessagesRead(ctx context.Context, in service.MarkReadInput) (*service.ReadReceipt, error)
-	BuildMessageNewPayload(ctx context.Context, msg *service.MessageResponse) (*service.MessageNewPayload, error)
+	BuildMessageNewPayload(ctx context.Context, msg *service.MessageResponse, recipientID ...bson.ObjectID) (*service.MessageNewPayload, error)
+	ListGroupRecipientIDs(ctx context.Context, conversationID string, excludeSender bson.ObjectID) ([]bson.ObjectID, error)
 }
 
 // Client is one authenticated WebSocket connection.
@@ -356,6 +358,14 @@ func (c *Client) dispatchSavedMessage(msg *service.MessageResponse) {
 		_ = c.TrySend(payload)
 	}
 
+	if msg.ReceiverID != "" {
+		c.dispatchPrivateMessageNew(msg)
+		return
+	}
+	c.dispatchGroupMessageNew(msg)
+}
+
+func (c *Client) dispatchPrivateMessageNew(msg *service.MessageResponse) {
 	newPayload, err := c.chat.BuildMessageNewPayload(context.Background(), msg)
 	if err != nil {
 		return
@@ -375,7 +385,6 @@ func (c *Client) dispatchSavedMessage(msg *service.MessageResponse) {
 	}
 
 	// Offline receivers get zero deliveries; history sync will catch these up.
-	// Reconnect alone never marks old messages delivered.
 	deliveredCount := c.hub.SendMessageNewToUser(receiverID, msg.ID, payload)
 	if deliveredCount == 0 {
 		return
@@ -385,12 +394,56 @@ func (c *Client) dispatchSavedMessage(msg *service.MessageResponse) {
 	if err != nil || receipt == nil || !receipt.Changed {
 		return
 	}
+	c.emitDelivered(receipt)
+}
 
-	deliveredEnv, err := NewDataEnvelope(EventMessageDelivered, map[string]any{
+func (c *Client) dispatchGroupMessageNew(msg *service.MessageResponse) {
+	senderID, err := bson.ObjectIDFromHex(msg.SenderID)
+	if err != nil {
+		return
+	}
+	recipients, err := c.chat.ListGroupRecipientIDs(context.Background(), msg.ConversationID, senderID)
+	if err != nil {
+		return
+	}
+	for _, recipientID := range recipients {
+		newPayload, err := c.chat.BuildMessageNewPayload(context.Background(), msg, recipientID)
+		if err != nil {
+			continue
+		}
+		newEnv, err := NewDataEnvelope(EventMessageNew, newPayload)
+		if err != nil {
+			continue
+		}
+		payload, err := EncodeEnvelope(newEnv)
+		if err != nil {
+			continue
+		}
+		deliveredCount := c.hub.SendMessageNewToUser(recipientID, msg.ID, payload)
+		if deliveredCount == 0 {
+			continue
+		}
+		receipt, err := c.chat.MarkGroupMessageDelivered(context.Background(), msg.ID, recipientID)
+		if err != nil || receipt == nil || !receipt.Changed {
+			continue
+		}
+		c.emitDelivered(receipt)
+	}
+}
+
+func (c *Client) emitDelivered(receipt *service.DeliveredReceipt) {
+	if receipt == nil {
+		return
+	}
+	data := map[string]any{
 		"conversation_id": receipt.ConversationID,
 		"message_id":      receipt.MessageID,
 		"delivered_at":    receipt.DeliveredAt,
-	})
+	}
+	if receipt.UserID != "" {
+		data["user_id"] = receipt.UserID
+	}
+	deliveredEnv, err := NewDataEnvelope(EventMessageDelivered, data)
 	if err != nil {
 		return
 	}
@@ -432,6 +485,9 @@ func (c *Client) handleMessageRead(raw []byte) {
 		"read_at":         receipt.ReadAt,
 		"unread_count":    receipt.UnreadCount,
 	}
+	if receipt.UserID != "" {
+		readData["user_id"] = receipt.UserID
+	}
 	readEnv, err := NewDataEnvelope(EventMessageRead, readData)
 	if err != nil {
 		return
@@ -441,8 +497,22 @@ func (c *Client) handleMessageRead(raw []byte) {
 		return
 	}
 
-	if senderID, err := bson.ObjectIDFromHex(receipt.SenderID); err == nil {
-		_ = c.hub.SendToUser(senderID, payload)
+	notified := map[string]struct{}{}
+	notify := func(rawID string) {
+		if rawID == "" {
+			return
+		}
+		if _, ok := notified[rawID]; ok {
+			return
+		}
+		if oid, err := bson.ObjectIDFromHex(rawID); err == nil {
+			_ = c.hub.SendToUser(oid, payload)
+			notified[rawID] = struct{}{}
+		}
+	}
+	notify(receipt.SenderID)
+	for _, id := range receipt.SenderIDs {
+		notify(id)
 	}
 	_ = c.TrySend(payload)
 }

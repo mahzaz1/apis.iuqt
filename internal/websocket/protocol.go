@@ -17,6 +17,10 @@ const (
 	EventMessageDelivered = "message.delivered"
 	EventMessageRead      = "message.read"
 	EventPresenceUpdate   = "presence.update"
+	EventGroupUpdated     = "group.updated"
+	EventGroupMemberAdded = "group.member_added"
+	EventGroupMemberRemoved = "group.member_removed"
+	EventGroupMemberLeft  = "group.member_left"
 	EventError            = "error"
 )
 

@@ -38,6 +38,23 @@ type fakeChatStore struct {
 func (f *fakeChatStore) CreatePrivateConversation(ctx context.Context, userA, userB bson.ObjectID) (*model.Conversation, bool, error) {
 	return nil, false, errors.New("not implemented")
 }
+func (f *fakeChatStore) CreateGroupConversation(ctx context.Context, conv *model.Conversation) (*model.Conversation, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeChatStore) UpdateGroupMeta(ctx context.Context, conversationID bson.ObjectID, name, description *string, imageMediaID *bson.ObjectID, clearImage bool) (*model.Conversation, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeChatStore) ReplaceGroupMembership(ctx context.Context, conversationID bson.ObjectID, participants []bson.ObjectID, members []model.GroupMember, active bool) (*model.Conversation, error) {
+	if f.conv == nil || f.conv.ID != conversationID {
+		return nil, chatrepo.ErrConversationNotFound
+	}
+	f.conv.Participants = append([]bson.ObjectID{}, participants...)
+	f.conv.Members = append([]model.GroupMember{}, members...)
+	f.conv.Active = &active
+	f.conv.UpdatedAt = time.Now().UTC()
+	cp := *f.conv
+	return &cp, nil
+}
 func (f *fakeChatStore) FindConversationByID(ctx context.Context, id bson.ObjectID) (*model.Conversation, error) {
 	if f.findErr != nil {
 		return nil, f.findErr
@@ -64,6 +81,18 @@ func (f *fakeChatStore) SaveMessage(ctx context.Context, msg *model.Message) (*m
 	f.saved = &cp
 	return &cp, nil
 }
+func (f *fakeChatStore) SaveGroupMessage(ctx context.Context, msg *model.Message, recipientIDs []bson.ObjectID) (*model.Message, error) {
+	if f.saveErr != nil {
+		return nil, f.saveErr
+	}
+	cp := *msg
+	if cp.ID.IsZero() {
+		cp.ID = bson.NewObjectID()
+	}
+	cp.ReceiverID = bson.ObjectID{}
+	f.saved = &cp
+	return &cp, nil
+}
 func (f *fakeChatStore) UpdateLastMessageAt(ctx context.Context, conversationID bson.ObjectID, at time.Time) error {
 	if f.updateErr != nil {
 		return f.updateErr
@@ -74,17 +103,32 @@ func (f *fakeChatStore) UpdateLastMessageAt(ctx context.Context, conversationID 
 func (f *fakeChatStore) MarkMessageDelivered(ctx context.Context, messageID bson.ObjectID, at time.Time) (*model.Message, bool, error) {
 	return nil, false, errors.New("not implemented")
 }
+func (f *fakeChatStore) MarkGroupReceiptDelivered(ctx context.Context, messageID, userID bson.ObjectID, deliveredAt time.Time) (*model.MessageReceipt, bool, error) {
+	return nil, false, errors.New("not implemented")
+}
 func (f *fakeChatStore) FindMessagesByIDs(ctx context.Context, ids []bson.ObjectID) ([]model.Message, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeChatStore) FindReceiptsByMessageIDsForUser(ctx context.Context, userID bson.ObjectID, messageIDs []bson.ObjectID) (map[string]model.MessageReceipt, error) {
 	return nil, errors.New("not implemented")
 }
 func (f *fakeChatStore) MarkMessagesRead(ctx context.Context, conversationID, receiverID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error) {
 	return nil, errors.New("not implemented")
 }
+func (f *fakeChatStore) MarkGroupReceiptsRead(ctx context.Context, conversationID, readerID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error) {
+	return nil, errors.New("not implemented")
+}
 func (f *fakeChatStore) CountUnreadInConversation(ctx context.Context, receiverID, conversationID bson.ObjectID) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+func (f *fakeChatStore) CountGroupUnreadInConversation(ctx context.Context, userID, conversationID bson.ObjectID) (int64, error) {
 	return 0, errors.New("not implemented")
 }
 func (f *fakeChatStore) CountUnreadTotal(ctx context.Context, receiverID bson.ObjectID) (int64, error) {
 	return 0, errors.New("not implemented")
+}
+func (f *fakeChatStore) CountGroupUnreadTotal(ctx context.Context, userID bson.ObjectID) (int64, error) {
+	return 0, nil
 }
 func (f *fakeChatStore) ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64) ([]model.Conversation, int64, error) {
 	return nil, 0, errors.New("not implemented")
@@ -95,11 +139,20 @@ func (f *fakeChatStore) FindLatestMessagesByConversationIDs(ctx context.Context,
 func (f *fakeChatStore) CountUnreadByConversations(ctx context.Context, receiverID bson.ObjectID, conversationIDs []bson.ObjectID) (map[string]int64, error) {
 	return nil, errors.New("not implemented")
 }
+func (f *fakeChatStore) CountGroupUnreadByConversations(ctx context.Context, userID bson.ObjectID, conversationIDs []bson.ObjectID) (map[string]int64, error) {
+	return map[string]int64{}, nil
+}
 func (f *fakeChatStore) FriendIDsAmong(ctx context.Context, userID bson.ObjectID, otherIDs []bson.ObjectID) (map[string]bool, error) {
 	return nil, errors.New("not implemented")
 }
 func (f *fakeChatStore) ListMessagesByConversationAfter(ctx context.Context, conversationID bson.ObjectID, after *chatrepo.MessageCursor, limit int64) ([]model.Message, error) {
 	return nil, errors.New("not implemented")
+}
+func (f *fakeChatStore) UserTouchedGroup(ctx context.Context, userID, conversationID bson.ObjectID) (bool, error) {
+	return false, nil
+}
+func (f *fakeChatStore) EnsureSoftLeftGroupMember(ctx context.Context, conversationID, userID bson.ObjectID) (*model.Conversation, error) {
+	return f.conv, nil
 }
 
 func TestSendImageMessageSuccess(t *testing.T) {

@@ -725,6 +725,12 @@ GET /api/v1/chat/conversations?limit=20&offset=0
         "media_id": null,
         "duration_seconds": null,
         "sender_id": "...",
+        "sender": {
+          "user_id": "...",
+          "username": "bob",
+          "display_name": "Bob",
+          "profile_image": "https://..."
+        },
         "created_at": "..."
       },
       "unread_count": 2,
@@ -738,6 +744,7 @@ GET /api/v1/chat/conversations?limit=20&offset=0
 ```
 
 `last_message` may be `null`.  
+For groups, show `last_message.sender.display_name` in the inbox preview (who sent the last message).  
 `can_message: false` after unfriend — show history read-only.
 
 ### Create or get private conversation
@@ -785,6 +792,12 @@ GET /api/v1/chat/conversations/{conversation_id}/messages?limit=20&cursor={opaqu
       "message_id": "...",
       "conversation_id": "...",
       "sender_id": "...",
+      "sender": {
+        "user_id": "...",
+        "username": "bob",
+        "display_name": "Bob",
+        "profile_image": "https://..."
+      },
       "receiver_id": "...",
       "message_type": "text",
       "content": "Hello",
@@ -805,7 +818,7 @@ GET /api/v1/chat/conversations/{conversation_id}/messages?limit=20&cursor={opaqu
 }
 ```
 
-While `has_more`, follow `next_cursor`. Persist latest `cursor` per conversation locally.
+Use `sender.display_name` / `sender.profile_image` for message bubbles (especially groups). While `has_more`, follow `next_cursor`. Persist latest `cursor` per conversation locally.
 
 ### Send text (HTTP)
 
@@ -989,7 +1002,7 @@ Trigger offline sync after this (see §13).
 #### `message.sent` (to sender)
 
 Full `MessageResponse` fields:  
-`id`, `conversation_id`, `sender_id`, `receiver_id`, `message_type`, `content`, optional `media_id` / `url` / `duration_seconds`, `status`, `created_at`, `updated_at`.
+`id`, `conversation_id`, `sender_id`, `sender` (`user_id`, `username`, `display_name`, `profile_image`), `receiver_id`, `message_type`, `content`, optional `media_id` / `url` / `duration_seconds`, `status`, `created_at`, `updated_at`.
 
 Replace optimistic local bubble with this payload.
 

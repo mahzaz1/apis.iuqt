@@ -117,6 +117,33 @@ func TestParsePagination(t *testing.T) {
 	}
 }
 
+func TestToMessageSenderIncludesNameAndImage(t *testing.T) {
+	t.Parallel()
+
+	id := bson.NewObjectID()
+	missing := toMessageSender(id, nil)
+	if missing.UserID != id.Hex() || missing.Username != nil || missing.DisplayName != nil || missing.ProfileImage != nil {
+		t.Fatalf("unexpected empty sender: %+v", missing)
+	}
+
+	user := &authmodel.User{
+		ID:           id,
+		Username:     "alice",
+		DisplayName:  "Alice",
+		ProfileImage: "https://cdn.example/a.jpg",
+	}
+	got := toMessageSender(id, user)
+	if got.Username == nil || *got.Username != "alice" {
+		t.Fatalf("username: %+v", got.Username)
+	}
+	if got.DisplayName == nil || *got.DisplayName != "Alice" {
+		t.Fatalf("display_name: %+v", got.DisplayName)
+	}
+	if got.ProfileImage == nil || *got.ProfileImage != "https://cdn.example/a.jpg" {
+		t.Fatalf("profile_image: %+v", got.ProfileImage)
+	}
+}
+
 func TestToPublicParticipantHandlesMissingUser(t *testing.T) {
 	t.Parallel()
 
@@ -180,6 +207,20 @@ func TestToLastMessageSummary(t *testing.T) {
 	got := toLastMessageSummary(msg)
 	if got == nil || got.MessageID != msg.ID.Hex() || got.Content != "hello" || got.SenderID != msg.SenderID.Hex() {
 		t.Fatalf("unexpected summary: %+v", got)
+	}
+	if got.Sender == nil || got.Sender.UserID != msg.SenderID.Hex() {
+		t.Fatalf("expected sender stub, got %+v", got.Sender)
+	}
+
+	named := toLastMessageSummary(msg, map[string]*authmodel.User{
+		msg.SenderID.Hex(): {
+			ID:          msg.SenderID,
+			Username:    "bob",
+			DisplayName: "Bob",
+		},
+	})
+	if named.Sender == nil || named.Sender.DisplayName == nil || *named.Sender.DisplayName != "Bob" {
+		t.Fatalf("expected sender display_name Bob, got %+v", named.Sender)
 	}
 }
 

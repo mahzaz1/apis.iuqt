@@ -173,20 +173,29 @@ type SendTextInput struct {
 	Content        string
 }
 
+// MessageSender is the public profile of a message author (history + live payloads).
+type MessageSender struct {
+	UserID       string  `json:"user_id"`
+	Username     *string `json:"username"`
+	DisplayName  *string `json:"display_name"`
+	ProfileImage *string `json:"profile_image"`
+}
+
 // MessageResponse is the API representation of a chat message.
 type MessageResponse struct {
-	ID              string    `json:"id"`
-	ConversationID  string    `json:"conversation_id"`
-	SenderID        string    `json:"sender_id"`
-	ReceiverID      string    `json:"receiver_id,omitempty"`
-	MessageType     string    `json:"message_type"`
-	Content         string    `json:"content"`
-	MediaID         *string   `json:"media_id,omitempty"`
-	URL             *string   `json:"url,omitempty"`
-	DurationSeconds *int      `json:"duration_seconds,omitempty"`
-	Status          string    `json:"status"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID              string         `json:"id"`
+	ConversationID  string         `json:"conversation_id"`
+	SenderID        string         `json:"sender_id"`
+	Sender          *MessageSender `json:"sender,omitempty"`
+	ReceiverID      string         `json:"receiver_id,omitempty"`
+	MessageType     string         `json:"message_type"`
+	Content         string         `json:"content"`
+	MediaID         *string        `json:"media_id,omitempty"`
+	URL             *string        `json:"url,omitempty"`
+	DurationSeconds *int           `json:"duration_seconds,omitempty"`
+	Status          string         `json:"status"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
 }
 
 // SendTextMessage saves a text message in a private or group conversation.
@@ -228,7 +237,7 @@ func (s *Service) SendTextMessage(ctx context.Context, in SendTextInput) (*Messa
 	if err != nil {
 		return nil, err
 	}
-	return toMessageResponse(saved), nil
+	return s.messageResponseWithSender(ctx, saved)
 }
 
 // SendMediaInput is the authenticated send-media-message command (image, video, or audio).
@@ -340,7 +349,7 @@ func (s *Service) SendMediaMessage(ctx context.Context, in SendMediaInput) (*Mes
 	if err != nil {
 		return nil, err
 	}
-	return toMessageResponse(saved), nil
+	return s.messageResponseWithSender(ctx, saved)
 }
 
 func (s *Service) persistMessage(ctx context.Context, conv *model.Conversation, msg *model.Message) (*model.Message, error) {
@@ -476,20 +485,21 @@ type TotalUnreadResponse struct {
 // MessageNewPayload is message.new WebSocket data with conversation unread count.
 // Cursor lets reconnecting clients advance their per-conversation sync watermark.
 type MessageNewPayload struct {
-	ID              string    `json:"id"`
-	ConversationID  string    `json:"conversation_id"`
-	SenderID        string    `json:"sender_id"`
-	ReceiverID      string    `json:"receiver_id,omitempty"`
-	MessageType     string    `json:"message_type"`
-	Content         string    `json:"content"`
-	MediaID         *string   `json:"media_id,omitempty"`
-	URL             *string   `json:"url,omitempty"`
-	DurationSeconds *int      `json:"duration_seconds,omitempty"`
-	Status          string    `json:"status"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
-	UnreadCount     int64     `json:"unread_count"`
-	Cursor          string    `json:"cursor"`
+	ID              string         `json:"id"`
+	ConversationID  string         `json:"conversation_id"`
+	SenderID        string         `json:"sender_id"`
+	Sender          *MessageSender `json:"sender,omitempty"`
+	ReceiverID      string         `json:"receiver_id,omitempty"`
+	MessageType     string         `json:"message_type"`
+	Content         string         `json:"content"`
+	MediaID         *string        `json:"media_id,omitempty"`
+	URL             *string        `json:"url,omitempty"`
+	DurationSeconds *int           `json:"duration_seconds,omitempty"`
+	Status          string         `json:"status"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+	UnreadCount     int64          `json:"unread_count"`
+	Cursor          string         `json:"cursor"`
 }
 
 // MarkReadInput is the authenticated mark-messages-read command.
@@ -718,6 +728,7 @@ func (s *Service) BuildMessageNewPayload(ctx context.Context, msg *MessageRespon
 		ID:              msg.ID,
 		ConversationID:  msg.ConversationID,
 		SenderID:        msg.SenderID,
+		Sender:          msg.Sender,
 		ReceiverID:      msg.ReceiverID,
 		MessageType:     msg.MessageType,
 		Content:         msg.Content,
@@ -807,13 +818,14 @@ type PublicParticipant struct {
 
 // LastMessageSummary is the latest message preview for a conversation list item.
 type LastMessageSummary struct {
-	MessageID       string    `json:"message_id"`
-	Content         string    `json:"content"`
-	MessageType     string    `json:"message_type"`
-	MediaID         *string   `json:"media_id,omitempty"`
-	DurationSeconds *int      `json:"duration_seconds,omitempty"`
-	SenderID        string    `json:"sender_id"`
-	CreatedAt       time.Time `json:"created_at"`
+	MessageID       string         `json:"message_id"`
+	Content         string         `json:"content"`
+	MessageType     string         `json:"message_type"`
+	MediaID         *string        `json:"media_id,omitempty"`
+	DurationSeconds *int           `json:"duration_seconds,omitempty"`
+	SenderID        string         `json:"sender_id"`
+	Sender          *MessageSender `json:"sender,omitempty"`
+	CreatedAt       time.Time      `json:"created_at"`
 }
 
 // ConversationListItem is one conversation in the authenticated user's inbox list.
@@ -888,11 +900,30 @@ func (s *Service) ListConversations(ctx context.Context, userID bson.ObjectID, l
 		}
 	}
 
-	usersByID, err := s.usersByID(ctx, participantIDs)
+	latestByConversation, err := s.chat.FindLatestMessagesByConversationIDs(ctx, conversationIDs)
 	if err != nil {
 		return nil, err
 	}
-	latestByConversation, err := s.chat.FindLatestMessagesByConversationIDs(ctx, conversationIDs)
+
+	// Batch-load private peer profiles + last-message authors (needed for group inbox preview).
+	profileIDs := append([]bson.ObjectID{}, participantIDs...)
+	seenProfile := make(map[string]struct{}, len(participantIDs)+len(latestByConversation))
+	for _, id := range participantIDs {
+		seenProfile[id.Hex()] = struct{}{}
+	}
+	for _, msg := range latestByConversation {
+		if msg == nil || msg.SenderID.IsZero() {
+			continue
+		}
+		key := msg.SenderID.Hex()
+		if _, ok := seenProfile[key]; ok {
+			continue
+		}
+		seenProfile[key] = struct{}{}
+		profileIDs = append(profileIDs, msg.SenderID)
+	}
+
+	usersByID, err := s.usersByID(ctx, profileIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -915,7 +946,7 @@ func (s *Service) ListConversations(ctx context.Context, userID bson.ObjectID, l
 		item := ConversationListItem{
 			ConversationID: conv.ID.Hex(),
 			Type:           conv.Type,
-			LastMessage:    toLastMessageSummary(latestByConversation[conv.ID.Hex()]),
+			LastMessage:    toLastMessageSummary(latestByConversation[conv.ID.Hex()], usersByID),
 		}
 		switch conv.Type {
 		case model.ConversationTypePrivate:
@@ -989,11 +1020,11 @@ func toPublicParticipant(userID bson.ObjectID, user *authmodel.User, online bool
 	return participant
 }
 
-func toLastMessageSummary(msg *model.Message) *LastMessageSummary {
+func toLastMessageSummary(msg *model.Message, usersByID ...map[string]*authmodel.User) *LastMessageSummary {
 	if msg == nil {
 		return nil
 	}
-	return &LastMessageSummary{
+	summary := &LastMessageSummary{
 		MessageID:       msg.ID.Hex(),
 		Content:         msg.Content,
 		MessageType:     msg.MessageType,
@@ -1002,24 +1033,31 @@ func toLastMessageSummary(msg *model.Message) *LastMessageSummary {
 		SenderID:        msg.SenderID.Hex(),
 		CreatedAt:       msg.CreatedAt,
 	}
+	var user *authmodel.User
+	if len(usersByID) > 0 && usersByID[0] != nil {
+		user = usersByID[0][msg.SenderID.Hex()]
+	}
+	summary.Sender = toMessageSender(msg.SenderID, user)
+	return summary
 }
 
 // HistoryMessageItem is one message in a conversation history page.
 // Cursor is an opaque resume token for this message: pass it as ?cursor= to
 // fetch messages strictly after it (offline sync / reconnection catch-up).
 type HistoryMessageItem struct {
-	MessageID       string    `json:"message_id"`
-	ConversationID  string    `json:"conversation_id"`
-	SenderID        string    `json:"sender_id"`
-	ReceiverID      string    `json:"receiver_id,omitempty"`
-	MessageType     string    `json:"message_type"`
-	Content         string    `json:"content"`
-	MediaID         *string   `json:"media_id,omitempty"`
-	URL             *string   `json:"url,omitempty"`
-	DurationSeconds *int      `json:"duration_seconds,omitempty"`
-	Status          string    `json:"status"`
-	CreatedAt       time.Time `json:"created_at"`
-	Cursor          string    `json:"cursor"`
+	MessageID       string         `json:"message_id"`
+	ConversationID  string         `json:"conversation_id"`
+	SenderID        string         `json:"sender_id"`
+	Sender          *MessageSender `json:"sender,omitempty"`
+	ReceiverID      string         `json:"receiver_id,omitempty"`
+	MessageType     string         `json:"message_type"`
+	Content         string         `json:"content"`
+	MediaID         *string        `json:"media_id,omitempty"`
+	URL             *string        `json:"url,omitempty"`
+	DurationSeconds *int           `json:"duration_seconds,omitempty"`
+	Status          string         `json:"status"`
+	CreatedAt       time.Time      `json:"created_at"`
+	Cursor          string         `json:"cursor"`
 }
 
 // MessageHistoryResponse is a cursor-paginated message history page.
@@ -1119,10 +1157,84 @@ func (s *Service) ListMessageHistory(ctx context.Context, in ListMessageHistoryI
 			}
 		}
 	}
+	if err := s.attachHistorySenders(ctx, page.Items); err != nil {
+		return nil, err
+	}
 	page.CanMessage = canMessage
 	page.Online = online
 	page.LastSeenAt = lastSeenAt
 	return page, nil
+}
+
+// attachHistorySenders fills sender username / display_name / profile_image on history items.
+func (s *Service) attachHistorySenders(ctx context.Context, items []HistoryMessageItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]bson.ObjectID, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		if item.SenderID == "" {
+			continue
+		}
+		if _, ok := seen[item.SenderID]; ok {
+			continue
+		}
+		oid, err := bson.ObjectIDFromHex(item.SenderID)
+		if err != nil {
+			continue
+		}
+		seen[item.SenderID] = struct{}{}
+		ids = append(ids, oid)
+	}
+	var users map[string]*authmodel.User
+	if s != nil && s.users != nil {
+		var err error
+		users, err = s.usersByID(ctx, ids)
+		if err != nil {
+			return err
+		}
+	}
+	for i := range items {
+		oid, err := bson.ObjectIDFromHex(items[i].SenderID)
+		if err != nil {
+			continue
+		}
+		var user *authmodel.User
+		if users != nil {
+			user = users[items[i].SenderID]
+		}
+		items[i].Sender = toMessageSender(oid, user)
+	}
+	return nil
+}
+
+func (s *Service) messageResponseWithSender(ctx context.Context, msg *model.Message) (*MessageResponse, error) {
+	resp := toMessageResponse(msg)
+	if msg == nil {
+		return resp, nil
+	}
+	if s == nil || s.users == nil {
+		resp.Sender = toMessageSender(msg.SenderID, nil)
+		return resp, nil
+	}
+	user, err := s.users.FindByID(ctx, msg.SenderID)
+	if err != nil {
+		return nil, err
+	}
+	resp.Sender = toMessageSender(msg.SenderID, user)
+	return resp, nil
+}
+
+func toMessageSender(userID bson.ObjectID, user *authmodel.User) *MessageSender {
+	sender := &MessageSender{UserID: userID.Hex()}
+	if user == nil {
+		return sender
+	}
+	sender.Username = optionalString(user.Username)
+	sender.DisplayName = optionalString(user.DisplayName)
+	sender.ProfileImage = optionalString(user.ProfileImage)
+	return sender
 }
 
 // authorizeConversationAccess allows current participants and former group members

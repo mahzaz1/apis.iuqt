@@ -1005,6 +1005,12 @@ Reconnect / history sync does **not** auto-mark delivered or read.
         "content": "Hello! How are you?",
         "message_type": "text",
         "sender_id": "674a00000000000000000002",
+        "sender": {
+          "user_id": "674a00000000000000000002",
+          "username": "bob",
+          "display_name": "Bob",
+          "profile_image": "https://res.cloudinary.com/demo/image/upload/bob.jpg"
+        },
         "created_at": "2026-11-26T07:10:00Z"
       },
       "unread_count": 2,
@@ -1018,6 +1024,7 @@ Reconnect / history sync does **not** auto-mark delivered or read.
 ```
 
 `last_message` may be `null`.  
+`last_message.sender` has `display_name` / `username` / `profile_image` so group inbox can show who sent the preview.  
 `can_message: false` after unfriend (history still listable if conversation exists).  
 Media last messages may include `media_id` / `duration_seconds`.
 
@@ -1086,6 +1093,12 @@ Group rows use `type: "group"` with `name`, `description`, `image_media_id` / `i
       "message_id": "674c00000000000000000020",
       "conversation_id": "674b00000000000000000010",
       "sender_id": "674a00000000000000000002",
+      "sender": {
+        "user_id": "674a00000000000000000002",
+        "username": "bob",
+        "display_name": "Bob",
+        "profile_image": "https://res.cloudinary.com/demo/image/upload/bob.jpg"
+      },
       "receiver_id": "674a00000000000000000001",
       "message_type": "text",
       "content": "Hello! How are you?",
@@ -1103,7 +1116,7 @@ Group rows use `type: "group"` with `name`, `description`, `image_media_id` / `i
 }
 ```
 
-Media history items may include `media_id`, `url`, `duration_seconds`.
+Each item includes `sender` (`user_id`, `username`, `display_name`, `profile_image`) for chat UI. Media history items may also include `media_id`, `url`, `duration_seconds`.
 
 | Status | When |
 |--------|------|
@@ -1135,6 +1148,12 @@ Max content length: **5000** characters.
   "id": "674c00000000000000000020",
   "conversation_id": "674b00000000000000000010",
   "sender_id": "674a00000000000000000002",
+  "sender": {
+    "user_id": "674a00000000000000000002",
+    "username": "bob",
+    "display_name": "Bob",
+    "profile_image": "https://res.cloudinary.com/demo/image/upload/bob.jpg"
+  },
   "receiver_id": "674a00000000000000000001",
   "message_type": "text",
   "content": "Hello! How are you?",
@@ -1447,6 +1466,12 @@ Error codes: `invalid_event`, `invalid_payload`, `unsupported_event`, `invalid_i
     "id": "674c00000000000000000020",
     "conversation_id": "674b00000000000000000010",
     "sender_id": "674a00000000000000000002",
+    "sender": {
+      "user_id": "674a00000000000000000002",
+      "username": "bob",
+      "display_name": "Bob",
+      "profile_image": "https://res.cloudinary.com/demo/image/upload/bob.jpg"
+    },
     "receiver_id": "674a00000000000000000001",
     "message_type": "text",
     "content": "Hello",
@@ -1468,6 +1493,12 @@ Media sends include `media_id`, `url`, and optionally `duration_seconds`.
     "id": "674c00000000000000000020",
     "conversation_id": "674b00000000000000000010",
     "sender_id": "674a00000000000000000002",
+    "sender": {
+      "user_id": "674a00000000000000000002",
+      "username": "bob",
+      "display_name": "Bob",
+      "profile_image": "https://res.cloudinary.com/demo/image/upload/bob.jpg"
+    },
     "receiver_id": "674a00000000000000000001",
     "message_type": "text",
     "content": "Hello",

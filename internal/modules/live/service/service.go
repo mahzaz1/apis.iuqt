@@ -770,14 +770,25 @@ func (s *Service) SetMediaMode(ctx context.Context, actorID bson.ObjectID, callI
 	if !ok || p.Status != model.ParticipantStatusJoined {
 		return nil, ErrForbidden
 	}
+	// Once video, cameras may turn off for voice-like UI but media_mode stays video.
+	if call.MediaMode == model.MediaModeVideo && mode == model.MediaModeVoice {
+		return s.actionWithToken(ctx, call, actorID)
+	}
+	if call.MediaMode == mode {
+		return s.actionWithToken(ctx, call, actorID)
+	}
 	expected := call.Version
 	call.MediaMode = mode
 	updated, err := s.calls.ReplaceIfVersion(ctx, call, expected)
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
+	// Peers must remint LiveKit tokens after voice→video so they can publish camera.
 	s.emit(updated, appws.EventCallMediaModeChanged, participantIDs(updated), map[string]any{
-		"call_id": updated.ID.Hex(), "media_mode": mode, "user_id": actorID.Hex(),
+		"call_id":       updated.ID.Hex(),
+		"media_mode":    mode,
+		"user_id":       actorID.Hex(),
+		"refresh_token": true,
 	})
 	return s.actionWithToken(ctx, updated, actorID)
 }

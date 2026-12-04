@@ -839,6 +839,172 @@
           }
         }
       ]
+    },
+    {
+      "name": "Calls",
+      "item": [
+        {
+          "name": "Start Private Call",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"callee_id\": \"674a00000000000000000002\",\n  \"media_mode\": \"voice\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/calls"
+          }
+        },
+        {
+          "name": "Start Group Call",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"conversation_id\": \"674b00000000000000000030\",\n  \"media_mode\": \"video\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/calls/group"
+          }
+        },
+        {
+          "name": "Accept Call",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001/accept"
+          }
+        },
+        {
+          "name": "Join Group Call",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001/join"
+          }
+        },
+        {
+          "name": "Decline Call",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001/decline"
+          }
+        },
+        {
+          "name": "Cancel Call",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001/cancel"
+          }
+        },
+        {
+          "name": "Leave Call",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001/leave"
+          }
+        },
+        {
+          "name": "End Call",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001/end"
+          }
+        },
+        {
+          "name": "Refresh Call Token",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001/token"
+          }
+        },
+        {
+          "name": "Set Media Mode",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"media_mode\": \"video\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001/media-mode"
+          }
+        },
+        {
+          "name": "Signal Mute Camera",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"muted\": true,\n  \"camera_on\": false\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001/signal"
+          }
+        },
+        {
+          "name": "Get Call",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001"
+          }
+        },
+        {
+          "name": "Get Active Call",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/calls/active"
+          }
+        },
+        {
+          "name": "Call History",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/calls/history?limit=20&offset=0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Devices",
+      "item": [
+        {
+          "name": "Register Device",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"device-1\",\n  \"token\": \"fcm-registration-token\",\n  \"platform\": \"android\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/devices"
+          }
+        },
+        {
+          "name": "List Devices",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/devices"
+          }
+        },
+        {
+          "name": "Unregister Device",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/devices/device-1"
+          }
+        }
+      ]
     }
   ]
 }

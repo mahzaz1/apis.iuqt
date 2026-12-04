@@ -27,6 +27,10 @@ go.work.sum
 .env.*.local
 *.pem
 *.key
+*firebase*credentials*.json
+*service-account*.json
+*firebase-adminsdk*.json
+iuqt-chat-firebase-adminsdk*.json
 
 # IDE / editor
 .idea/

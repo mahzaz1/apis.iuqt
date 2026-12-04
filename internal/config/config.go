@@ -62,6 +62,21 @@ type Config struct {
 	MediaMaxUploadBytes int64
 	// MediaUploadDir is the local directory used by the local storage provider.
 	MediaUploadDir string
+
+	// LiveKit Cloud credentials (backend only; never expose API secret to clients).
+	LiveKitURL       string
+	LiveKitAPIKey    string
+	LiveKitAPISecret string
+	LiveKitTokenTTL  time.Duration
+
+	// CallRingTimeout is how long a call stays in ringing before missed.
+	CallRingTimeout time.Duration
+	// CallDisconnectGrace is how long to wait after LiveKit leave before ending 1:1.
+	CallDisconnectGrace time.Duration
+
+	// FCMEnabled is true when Firebase credentials path/JSON is configured.
+	FCMCredentialsFile string
+	FCMProjectID       string
 }
 
 // Load reads configuration from the environment.
@@ -114,6 +129,19 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("MEDIA_MAX_UPLOAD_SIZE_MB: %w", err)
 	}
 
+	liveKitTokenTTL, err := parseDuration(getEnv("LIVEKIT_TOKEN_TTL", "1h"))
+	if err != nil {
+		return nil, fmt.Errorf("LIVEKIT_TOKEN_TTL: %w", err)
+	}
+	callRingTimeout, err := parseDuration(getEnv("CALL_RING_TIMEOUT", "45s"))
+	if err != nil {
+		return nil, fmt.Errorf("CALL_RING_TIMEOUT: %w", err)
+	}
+	callDisconnectGrace, err := parseDuration(getEnv("CALL_DISCONNECT_GRACE", "60s"))
+	if err != nil {
+		return nil, fmt.Errorf("CALL_DISCONNECT_GRACE: %w", err)
+	}
+
 	smtpUser := firstNonEmpty(os.Getenv("SMTP_USER"), os.Getenv("GMAIL_USER"))
 	smtpPassword := firstNonEmpty(os.Getenv("SMTP_PASSWORD"), os.Getenv("GMAIL_APP_PASSWORD"))
 	emailFrom := firstNonEmpty(os.Getenv("EMAIL_FROM"), smtpUser)
@@ -155,6 +183,17 @@ func Load() (*Config, error) {
 
 		MediaMaxUploadBytes: int64(mediaMaxUploadMB) * 1024 * 1024,
 		MediaUploadDir:      getEnv("MEDIA_UPLOAD_DIR", "uploads/media"),
+
+		LiveKitURL:       strings.TrimSpace(os.Getenv("LIVEKIT_URL")),
+		LiveKitAPIKey:    strings.TrimSpace(os.Getenv("LIVEKIT_API_KEY")),
+		LiveKitAPISecret: strings.TrimSpace(os.Getenv("LIVEKIT_API_SECRET")),
+		LiveKitTokenTTL:  liveKitTokenTTL,
+
+		CallRingTimeout:     callRingTimeout,
+		CallDisconnectGrace: callDisconnectGrace,
+
+		FCMCredentialsFile: strings.TrimSpace(os.Getenv("FCM_CREDENTIALS_FILE")),
+		FCMProjectID:       strings.TrimSpace(os.Getenv("FCM_PROJECT_ID")),
 	}
 
 	if cfg.Region == "" {
@@ -208,8 +247,27 @@ func Load() (*Config, error) {
 	if strings.TrimSpace(cfg.MediaUploadDir) == "" {
 		return nil, fmt.Errorf("MEDIA_UPLOAD_DIR is required")
 	}
+	if cfg.LiveKitTokenTTL <= 0 {
+		return nil, fmt.Errorf("LIVEKIT_TOKEN_TTL must be positive")
+	}
+	if cfg.CallRingTimeout <= 0 {
+		return nil, fmt.Errorf("CALL_RING_TIMEOUT must be positive")
+	}
+	if cfg.CallDisconnectGrace < 0 {
+		return nil, fmt.Errorf("CALL_DISCONNECT_GRACE must not be negative")
+	}
+	// LiveKit credentials are optional at boot so local unit tests and non-call
+	// routes keep working; call APIs return 503 when the client is not configured.
 
 	return cfg, nil
+}
+
+// LiveKitConfigured reports whether LiveKit credentials are present.
+func (c *Config) LiveKitConfigured() bool {
+	if c == nil {
+		return false
+	}
+	return c.LiveKitURL != "" && c.LiveKitAPIKey != "" && c.LiveKitAPISecret != ""
 }
 
 func getEnv(key, fallback string) string {

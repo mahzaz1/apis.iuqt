@@ -340,7 +340,7 @@ Responsibility split (NOW):
 | LiveKit Cloud | Audio/video media for the call |
 | Client | Connect using token + server URL returned by the backend; never hold LiveKit API secrets |
 
-No LiveKit call APIs, tokens, or credentials are implemented in this codebase yet. Do not start LiveKit implementation until explicitly requested.
+LiveKit calling APIs are implemented under `internal/modules/live` (see `docs/LIVEKIT_CALLING_PLAN.md` and `docs/API_DOCUMENTATION.md` §13). Configure `LIVEKIT_URL`, `LIVEKIT_API_KEY`, and `LIVEKIT_API_SECRET` on the backend only.
 
 ### 10.4 Future regional expansion plan (LATER)
 

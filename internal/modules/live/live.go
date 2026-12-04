@@ -1,2 +1,2 @@
-// Package live will hold voice, video, and live-streaming module code.
+// Package live holds voice and video calling (LiveKit) module code.
 package live

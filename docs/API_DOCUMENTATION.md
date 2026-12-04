@@ -21,7 +21,9 @@ For building a mobile client step-by-step, see `docs/FLUTTER_IMPLEMENTATION_GUID
 10. [Chat (WebSocket)](#10-chat-websocket)
 11. [Offline sync & presence](#11-offline-sync--presence)
 12. [Complete endpoint index](#12-complete-endpoint-index)
-13. [Not implemented yet](#13-not-implemented-yet)
+13. [Voice & video calls (LiveKit)](#13-voice--video-calls-livekit)
+14. [Devices (FCM tokens)](#14-devices-fcm-tokens)
+15. [Not implemented yet](#15-not-implemented-yet)
 
 ---
 
@@ -37,7 +39,9 @@ IUQT is a social / messaging backend. Today it supports:
 | **Friends** | Friend requests, accept/reject/cancel, friends list, unfriend |
 | **Media** | Authenticated upload & download of image / video / audio files |
 | **Chat** | Private 1:1 and group conversations, text + media messages, read receipts, unread counts |
-| **WebSocket** | Realtime send/receive, delivery, read, presence, group membership events |
+| **Calls** | 1:1 and group voice/video via LiveKit; local/international classification; history |
+| **Devices** | FCM device token registration (push delivery needs Firebase credentials) |
+| **WebSocket** | Realtime send/receive, delivery, read, presence, group membership, call events |
 
 **Identity model**
 
@@ -1636,6 +1640,24 @@ Every implemented HTTP route:
 | 39 | DELETE | `/api/v1/chat/groups/{conversation_id}/members/{user_id}` | Bearer |
 | 40 | POST | `/api/v1/chat/groups/{conversation_id}/leave` | Bearer |
 | 41 | POST | `/api/v1/chat/groups/{conversation_id}/members/{user_id}/role` | Bearer |
+| 42 | POST | `/api/v1/calls` | Bearer |
+| 43 | POST | `/api/v1/calls/group` | Bearer |
+| 44 | GET | `/api/v1/calls/active` | Bearer |
+| 45 | GET | `/api/v1/calls/history` | Bearer |
+| 46 | GET | `/api/v1/calls/{call_id}` | Bearer |
+| 47 | POST | `/api/v1/calls/{call_id}/accept` | Bearer |
+| 48 | POST | `/api/v1/calls/{call_id}/join` | Bearer |
+| 49 | POST | `/api/v1/calls/{call_id}/decline` | Bearer |
+| 50 | POST | `/api/v1/calls/{call_id}/cancel` | Bearer |
+| 51 | POST | `/api/v1/calls/{call_id}/leave` | Bearer |
+| 52 | POST | `/api/v1/calls/{call_id}/end` | Bearer |
+| 53 | POST | `/api/v1/calls/{call_id}/token` | Bearer |
+| 54 | POST | `/api/v1/calls/{call_id}/media-mode` | Bearer |
+| 55 | POST | `/api/v1/calls/{call_id}/signal` | Bearer |
+| 56 | POST | `/api/v1/livekit/webhook` | LiveKit signature |
+| 57 | POST | `/api/v1/devices` | Bearer |
+| 58 | GET | `/api/v1/devices` | Bearer |
+| 59 | DELETE | `/api/v1/devices/{device_id}` | Bearer |
 
 ### WebSocket event index
 
@@ -1656,18 +1678,89 @@ Every implemented HTTP route:
 | Server → client | `group.member_added` |
 | Server → client | `group.member_removed` |
 | Server → client | `group.member_left` |
+| Server → client | `call.incoming` / `call.ringing` / `call.accepted` / `call.declined` / `call.cancelled` / `call.busy` / `call.missed` / `call.started` / `call.ended` |
+| Server → client | `call.participant_*` / `call.mute_changed` / `call.camera_changed` / `call.media_mode_changed` / `call.updated` |
 | Server → client | `error` |
 
 ---
 
-## 13. Not implemented yet
+## 13. Voice & video calls (LiveKit)
+
+Full design: `docs/LIVEKIT_CALLING_PLAN.md`.
+
+**Rules:** Friends for 1:1; active group members for group. Local vs international is classified from `home_country` but **not restricted**. Same LiveKit project for both. Auth: Bearer access JWT (except webhook).
+
+**Env (backend only):** `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, optional `LIVEKIT_TOKEN_TTL`, `CALL_RING_TIMEOUT`, `CALL_DISCONNECT_GRACE`. Push: `FCM_CREDENTIALS_FILE`, `FCM_PROJECT_ID` (optional; without them push is logged only).
+
+### Start private call
+
+`POST /api/v1/calls`
+
+```json
+{ "callee_id": "<ObjectID>", "media_mode": "voice|video", "client_request_id": "optional" }
+```
+
+**201:** `{ "call": {...}, "livekit": { "url", "token", "room_name" } }`  
+**Errors:** 400 · 403 not friends · 404 · 409 busy · 502 LiveKit unavailable  
+
+Busy callee: call is stored as `ended` / `busy` (no LiveKit block for caller).
+
+### Start group call
+
+`POST /api/v1/calls/group`
+
+```json
+{ "conversation_id": "<group id>", "media_mode": "voice|video", "invitee_ids": [], "client_request_id": "optional" }
+```
+
+Default invitees = all other active members. Starter is joined; others ring.
+
+### Shared actions
+
+| Method | Path | Who |
+|--------|------|-----|
+| POST | `/api/v1/calls/{id}/accept` | Private callee |
+| POST | `/api/v1/calls/{id}/join` | Group invitee |
+| POST | `/api/v1/calls/{id}/decline` | Invitee |
+| POST | `/api/v1/calls/{id}/cancel` | Starter (ringing / no other joined) |
+| POST | `/api/v1/calls/{id}/leave` | Group joined member |
+| POST | `/api/v1/calls/{id}/end` | Private either; group starter or group admin |
+| POST | `/api/v1/calls/{id}/token` | Joined participant (reconnect) |
+| POST | `/api/v1/calls/{id}/media-mode` | `{ "media_mode": "voice\|video" }` |
+| POST | `/api/v1/calls/{id}/signal` | `{ "muted"?, "camera_on"? }` |
+| GET | `/api/v1/calls/{id}` | Participant |
+| GET | `/api/v1/calls/active` | `{ "call": null\|Call, "livekit": null\|{url,token,room_name} }` — token present only when the actor is already **joined** |
+| GET | `/api/v1/calls/history?filter=&limit=&offset=` | `missed\|incoming\|outgoing\|group` |
+
+### LiveKit webhook
+
+`POST /api/v1/livekit/webhook` — **no** user JWT; LiveKit signature verified with API key/secret. Configure this HTTPS URL in LiveKit Cloud (e.g. `https://iuqt.novainpk.com/api/v1/livekit/webhook`).
+
+Handled events: `participant_left` / `participant_disconnected` (WS notify only — Mongo stay joined so clients can remint tokens); `room_finished` (end call as `disconnected`). Duplicate event IDs are ignored.
+
+On WS `connection.ready`, clients should `GET /api/v1/calls/active` to restore ringing/active state (and LiveKit credentials when already joined).
+
+---
+
+## 14. Devices (FCM tokens)
+
+| Method | Path | Body |
+|--------|------|------|
+| POST | `/api/v1/devices` | `{ "device_id", "token", "platform": "ios\|android" }` |
+| GET | `/api/v1/devices` | — |
+| DELETE | `/api/v1/devices/{device_id}` | — |
+
+Requires Bearer JWT. When `FCM_CREDENTIALS_FILE` and `FCM_PROJECT_ID` are set, the API sends data-only high-priority FCM messages via Firebase Admin SDK on incoming / cancelled / ended / missed calls. Invalid or unregistered tokens are deleted. Without those env vars, device registration still works and push attempts are logged only (`LoggingPush`). Firebase credentials are never returned by APIs.
+
+---
+
+## 15. Not implemented yet
 
 These are **not** available as APIs today:
 
 | Area | Status |
 |------|--------|
-| Voice / video calls | Not implemented (planned: classify local vs international by participant countries; initially one shared LiveKit Cloud project — see `docs/PROJECT_CONTEXT.md` §10) |
-| LiveKit / live streaming | Not implemented (single LiveKit Cloud project for now; secrets and tokens stay on Go backend) |
+| Live streaming rooms | Not implemented (calls use LiveKit; streaming is separate) |
 | Block / unblock users | Not implemented |
 | Cloudinary upload API | Profile accepts Cloudinary **URL string** only; chat media is local auth download |
 | Cross-region NATS fanout | Not wired into current API process |
@@ -1675,7 +1768,7 @@ These are **not** available as APIs today:
 | Password / forgot password | Out of scope |
 | Edit / delete message | No APIs |
 | Typing indicators | No events |
-| Push notifications (FCM) | Not in this API |
+| Country unlock / paid international | **Not required** for calling (calls allowed for all friends/members) |
 
 ---
 
@@ -1684,6 +1777,7 @@ These are **not** available as APIs today:
 | File | Purpose |
 |------|---------|
 | `postman.json` | Importable request collection |
+| `docs/LIVEKIT_CALLING_PLAN.md` | Calling design / state machines |
 | `docs/FLUTTER_IMPLEMENTATION_GUIDE.md` | Flutter client build guide (separate from this API doc) |
 | `docs/PROJECT_CONTEXT.md` | Product / tech context |
 | `docs/SERVER_DEPLOY_GUIDE.md` | Deploy / production host |

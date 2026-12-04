@@ -22,9 +22,18 @@ import (
 	chathandler "apis.iuqt/internal/modules/chat/handler"
 	chatrepo "apis.iuqt/internal/modules/chat/repository"
 	chatservice "apis.iuqt/internal/modules/chat/service"
+	deviceshandler "apis.iuqt/internal/modules/devices/handler"
+	devicesrepo "apis.iuqt/internal/modules/devices/repository"
+	devicesservice "apis.iuqt/internal/modules/devices/service"
 	friendshandler "apis.iuqt/internal/modules/friends/handler"
 	friendsrepo "apis.iuqt/internal/modules/friends/repository"
 	friendsservice "apis.iuqt/internal/modules/friends/service"
+	"apis.iuqt/internal/modules/live"
+	livehandler "apis.iuqt/internal/modules/live/handler"
+	livelivekit "apis.iuqt/internal/modules/live/livekit"
+	"apis.iuqt/internal/modules/live/notify"
+	liverepo "apis.iuqt/internal/modules/live/repository"
+	liveservice "apis.iuqt/internal/modules/live/service"
 	mediahandler "apis.iuqt/internal/modules/media/handler"
 	mediarepo "apis.iuqt/internal/modules/media/repository"
 	mediaservice "apis.iuqt/internal/modules/media/service"
@@ -100,6 +109,8 @@ func run() error {
 	friendsRepo := friendsrepo.New(mongoDB.Database)
 	chatRepo := chatrepo.New(mongoDB.Database, friendsRepo)
 	mediaRepo := mediarepo.New(mongoDB.Database)
+	callsRepo := liverepo.New(mongoDB.Database)
+	devicesRepo := devicesrepo.New(mongoDB.Database)
 	indexCtx, indexCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer indexCancel()
 	if err := repo.EnsureIndexes(indexCtx); err != nil {
@@ -113,6 +124,12 @@ func run() error {
 	}
 	if err := mediaRepo.EnsureIndexes(indexCtx); err != nil {
 		return fmt.Errorf("media indexes: %w", err)
+	}
+	if err := callsRepo.EnsureIndexes(indexCtx); err != nil {
+		return fmt.Errorf("calls indexes: %w", err)
+	}
+	if err := devicesRepo.EnsureIndexes(indexCtx); err != nil {
+		return fmt.Errorf("devices indexes: %w", err)
 	}
 
 	otpProvider := otp.NewFixedProvider(cfg.DevPhoneOTP)
@@ -168,8 +185,41 @@ func run() error {
 	chatHTTP := chathandler.New(chatSvc, tokenManager, chatHub)
 	fmt.Printf("Media local storage ready (dir=%s max_upload_bytes=%d)\n", cfg.MediaUploadDir, cfg.MediaMaxUploadBytes)
 
+	var mediaRoom liveservice.MediaRoom
+	if cfg.LiveKitConfigured() {
+		lkClient, err := livelivekit.New(livelivekit.Config{
+			URL: cfg.LiveKitURL, APIKey: cfg.LiveKitAPIKey, APISecret: cfg.LiveKitAPISecret, TokenTTL: cfg.LiveKitTokenTTL,
+		})
+		if err != nil {
+			return fmt.Errorf("livekit client: %w", err)
+		}
+		mediaRoom = lkClient
+		fmt.Println("LiveKit client configured")
+	} else {
+		fmt.Println("LiveKit not configured (set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET); call start will return 502")
+	}
+
+	pushSender, pushNote := notify.NewPushSender(notify.FCMConfig{
+		CredentialsFile: cfg.FCMCredentialsFile,
+		ProjectID:       cfg.FCMProjectID,
+	}, notify.RepoTokenSource{Repo: devicesRepo})
+	fmt.Println(pushNote)
+
+	callSvc := liveservice.New(callsRepo, repo, friendsRepo, chatRepo, mediaRoom, liveservice.Options{
+		RingTimeout:     cfg.CallRingTimeout,
+		TokenTTL:        cfg.LiveKitTokenTTL,
+		DisconnectGrace: cfg.CallDisconnectGrace,
+		WS:              notify.HubBridge{Hub: chatHub},
+		Push:            pushSender,
+	})
+	live.StartRingSweeper(ctx, callSvc, 5*time.Second)
+	liveHTTP := livehandler.New(callSvc, tokenManager)
+
+	devicesSvc := devicesservice.New(devicesRepo)
+	devicesHTTP := deviceshandler.New(devicesSvc, tokenManager)
+
 	mux := http.NewServeMux()
-	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP, chatHTTP, mediaHTTP)
+	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP, chatHTTP, mediaHTTP, liveHTTP, devicesHTTP)
 
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,

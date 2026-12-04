@@ -50,7 +50,8 @@ IUQT is a multi-region social / messaging backend. The Flutter app for **current
 | Image / video / audio messages | Done | Upload → send → display |
 | WebSocket realtime + presence | Done | Always-on chat socket |
 | Offline catch-up via history cursor | Done | Sync on connect / resume |
-| Calls, LiveKit, block, Cloudinary upload API | **Not on API** | Stub UI only / hide |
+| Calls / LiveKit | **On API** | See `docs/API_DOCUMENTATION.md` §13 and `docs/LIVEKIT_CALLING_PLAN.md` §13 Flutter contract |
+| Block, Cloudinary upload API | **Not on API** | Stub UI only / hide |
 | Group chat | **Implemented** | Use `/api/v1/chat/groups` + shared conversation message routes |
 
 **Auth model (critical):**
@@ -1267,11 +1268,18 @@ Always parse `{ "error": "..." }` for snackbars; for friend reverse-pending also
 
 ---
 
-## 19. Not implemented yet (do not build against API)
+## 19. Calls & devices (implemented on API)
+
+- **Calls:** `docs/API_DOCUMENTATION.md` §13 — start/accept/join/decline/cancel/leave/end, token refresh, history, active call sync.
+- **LiveKit:** Connect with `livekit.url` + `token` from API responses. Never store LiveKit API secrets in the app.
+- **WebSocket:** Handle `call.*` events; after `connection.ready` call `GET /api/v1/calls/active`.
+- **Devices:** `POST/GET/DELETE /api/v1/devices` for FCM tokens. After login, register the device token; unregister on logout. Server delivers data-only FCM when `FCM_CREDENTIALS_FILE` + `FCM_PROJECT_ID` are configured; otherwise only WebSocket notifies (push is logged server-side). Always confirm call state with `GET /api/v1/calls/active` or `GET /api/v1/calls/{id}` before joining — never trust push alone.
+- **Active restore:** `GET /api/v1/calls/active` returns `{ call, livekit? }`. `livekit` is included only when your participant status is already `joined` (reconnect without a separate token call).
+
+## 20. Not implemented yet (do not build against API)
 
 | Feature | Notes for Flutter |
 |---------|-------------------|
-| Voice / video calls | No LiveKit tokens / call APIs yet. When shipped: backend classifies local vs international, mints tokens from the (initially single) LiveKit Cloud project, and returns connection details; do not embed LiveKit API secrets in the app (`docs/PROJECT_CONTEXT.md` §10) |
 | Live streaming | Stub only on server |
 | Block / unblock | Not in API |
 | Cloudinary upload API | Profile accepts Cloudinary **URL string** only; chat media is local authenticated files |
@@ -1280,7 +1288,6 @@ Always parse `{ "error": "..." }` for snackbars; for friend reverse-pending also
 | Password auth | Out of scope forever per product rules |
 | Edit / delete message | No APIs |
 | Typing indicators | No events |
-| Push notifications (FCM) | Not in this API yet — plan locally later |
 | HTTP send → realtime push | Not wired; use WebSocket for live send |
 
 When these ship, extend this guide; until then hide or stub UI.

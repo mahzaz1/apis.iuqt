@@ -1647,6 +1647,7 @@ Every implemented HTTP route:
 | 46 | GET | `/api/v1/calls/{call_id}` | Bearer |
 | 47 | POST | `/api/v1/calls/{call_id}/accept` | Bearer |
 | 48 | POST | `/api/v1/calls/{call_id}/join` | Bearer |
+| 48a | POST | `/api/v1/calls/{call_id}/participants` | Bearer |
 | 49 | POST | `/api/v1/calls/{call_id}/decline` | Bearer |
 | 50 | POST | `/api/v1/calls/{call_id}/cancel` | Bearer |
 | 51 | POST | `/api/v1/calls/{call_id}/leave` | Bearer |
@@ -1721,6 +1722,7 @@ Default invitees = all other active members. Starter is joined; others ring.
 |--------|------|-----|
 | POST | `/api/v1/calls/{id}/accept` | Private callee |
 | POST | `/api/v1/calls/{id}/join` | Group invitee |
+| POST | `/api/v1/calls/{id}/participants` | Joined member — `{ "user_ids": ["..."] }`; active private call converts to ad-hoc conference (`type=group`, same LiveKit room) |
 | POST | `/api/v1/calls/{id}/decline` | Invitee |
 | POST | `/api/v1/calls/{id}/cancel` | Starter (ringing / no other joined) |
 | POST | `/api/v1/calls/{id}/leave` | Group joined member |

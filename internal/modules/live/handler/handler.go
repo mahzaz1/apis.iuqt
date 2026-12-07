@@ -44,6 +44,10 @@ type signalBody struct {
 	Camera *bool `json:"camera_on"`
 }
 
+type addParticipantsBody struct {
+	UserIDs []string `json:"user_ids"`
+}
+
 // RegisterRoutes mounts call routes.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/calls", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.StartPrivate)))
@@ -53,6 +57,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/calls/{call_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetCall)))
 	mux.Handle("POST /api/v1/calls/{call_id}/accept", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.Accept)))
 	mux.Handle("POST /api/v1/calls/{call_id}/join", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.Join)))
+	mux.Handle("POST /api/v1/calls/{call_id}/participants", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.AddParticipants)))
 	mux.Handle("POST /api/v1/calls/{call_id}/decline", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.Decline)))
 	mux.Handle("POST /api/v1/calls/{call_id}/cancel", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.Cancel)))
 	mux.Handle("POST /api/v1/calls/{call_id}/leave", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.Leave)))
@@ -131,6 +136,27 @@ func (h *Handler) Join(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := h.service.JoinCall(r.Context(), uid, r.PathValue("call_id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) AddParticipants(w http.ResponseWriter, r *http.Request) {
+	uid, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body addParticipantsBody
+	if err := decodeJSON(r, &body); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	result, err := h.service.AddParticipants(r.Context(), service.AddParticipantsInput{
+		ActorID: uid, CallID: r.PathValue("call_id"), UserIDs: body.UserIDs,
+	})
 	if err != nil {
 		writeServiceError(w, err)
 		return

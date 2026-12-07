@@ -115,6 +115,8 @@ func (m *memStore) ReplaceIfVersion(_ context.Context, call *model.Call, expecte
 	if cur.Version != expectedVersion {
 		return nil, liverepo.ErrConflict
 	}
+	call.Version = expectedVersion + 1
+	call.UpdatedAt = time.Now().UTC()
 	m.byID[call.ID.Hex()] = m.clone(call)
 	return m.clone(call), nil
 }
@@ -516,5 +518,288 @@ func TestGetActiveIncludesTokenWhenJoined(t *testing.T) {
 	}
 	if ringing.LiveKit != nil {
 		t.Fatal("ringing callee should not receive LiveKit token until accept")
+	}
+}
+
+func conferenceTestService(caller, callee, third bson.ObjectID) (*Service, *memStore, string) {
+	store := newMemStore()
+	media := &fakeMedia{}
+	friends := fakeFriends{friends: map[string]bool{
+		caller.Hex() + ":" + callee.Hex(): true,
+		caller.Hex() + ":" + third.Hex():  true,
+		callee.Hex() + ":" + third.Hex():  true,
+	}}
+	users := fakeUsers{byID: map[string]*authmodel.User{
+		caller.Hex(): {ID: caller, HomeCountry: "PK", DisplayName: "Alice"},
+		callee.Hex(): {ID: callee, HomeCountry: "CN", DisplayName: "Bob"},
+		third.Hex():  {ID: third, HomeCountry: "US", DisplayName: "Carol"},
+	}}
+	svc := New(store, users, friends, nil, media, Options{
+		RingTimeout: 45 * time.Second,
+		TokenTTL:    time.Hour,
+		WS:          notify.NoopWS{},
+		Push:        notify.NoopPush{},
+	})
+	started, err := svc.StartPrivateCall(context.Background(), StartPrivateInput{
+		CallerID: caller, CalleeID: callee.Hex(), MediaMode: "voice",
+	})
+	if err != nil {
+		panic(err)
+	}
+	if _, err := svc.AcceptCall(context.Background(), callee, started.Call.ID); err != nil {
+		panic(err)
+	}
+	return svc, store, started.Call.ID
+}
+
+func TestAddParticipantConvertsPrivateToConference(t *testing.T) {
+	t.Parallel()
+	caller, callee, third := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	svc, store, callID := conferenceTestService(caller, callee, third)
+
+	before, err := store.FindByID(context.Background(), mustOID(callID))
+	if err != nil || before == nil {
+		t.Fatal(err)
+	}
+	roomBefore := before.LiveKitRoomName
+	if before.Type != model.CallTypePrivate {
+		t.Fatalf("precondition type=%s", before.Type)
+	}
+
+	updated, err := svc.AddParticipants(context.Background(), AddParticipantsInput{
+		ActorID: caller, CallID: callID, UserIDs: []string{third.Hex()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Type != model.CallTypeGroup {
+		t.Fatalf("expected group after add, got %s", updated.Type)
+	}
+	if updated.LiveKitRoomName != roomBefore {
+		t.Fatal("LiveKit room must stay the same so original pair stays connected")
+	}
+	if updated.ConversationID != nil {
+		t.Fatal("ad-hoc conference must not invent a conversation_id")
+	}
+	if len(updated.Participants) != 3 {
+		t.Fatalf("participants=%d", len(updated.Participants))
+	}
+	var thirdStatus string
+	for _, p := range updated.Participants {
+		if p.UserID == third.Hex() {
+			thirdStatus = p.Status
+		}
+	}
+	if thirdStatus != model.ParticipantStatusRinging {
+		t.Fatalf("third status=%s", thirdStatus)
+	}
+
+	joined, err := svc.JoinCall(context.Background(), third, callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined.Call.Status != model.CallStatusActive {
+		t.Fatalf("status=%s", joined.Call.Status)
+	}
+	if joined.LiveKit == nil || joined.LiveKit.RoomName != roomBefore {
+		t.Fatalf("third should join same room, livekit=%#v", joined.LiveKit)
+	}
+
+	// Original caller leaving must not end the conference while others remain.
+	left, err := svc.LeaveCall(context.Background(), caller, callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left.Status != model.CallStatusActive {
+		t.Fatalf("status after host leave=%s", left.Status)
+	}
+}
+
+func TestAddParticipantWhileRingingRejected(t *testing.T) {
+	t.Parallel()
+	caller, callee, third := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	store := newMemStore()
+	friends := fakeFriends{friends: map[string]bool{
+		caller.Hex() + ":" + callee.Hex(): true,
+		caller.Hex() + ":" + third.Hex():  true,
+	}}
+	users := fakeUsers{byID: map[string]*authmodel.User{
+		caller.Hex(): {ID: caller, HomeCountry: "PK"},
+		callee.Hex(): {ID: callee, HomeCountry: "PK"},
+		third.Hex():  {ID: third, HomeCountry: "PK"},
+	}}
+	svc := New(store, users, friends, nil, &fakeMedia{}, Options{RingTimeout: time.Minute})
+	started, err := svc.StartPrivateCall(context.Background(), StartPrivateInput{
+		CallerID: caller, CalleeID: callee.Hex(), MediaMode: "voice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.AddParticipants(context.Background(), AddParticipantsInput{
+		ActorID: caller, CallID: started.Call.ID, UserIDs: []string{third.Hex()},
+	})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected conflict while ringing, got %v", err)
+	}
+}
+
+func TestAddParticipantRequiresFriendship(t *testing.T) {
+	t.Parallel()
+	caller, callee, stranger := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	store := newMemStore()
+	friends := fakeFriends{friends: map[string]bool{
+		caller.Hex() + ":" + callee.Hex(): true,
+	}}
+	users := fakeUsers{byID: map[string]*authmodel.User{
+		caller.Hex():   {ID: caller, HomeCountry: "PK"},
+		callee.Hex():   {ID: callee, HomeCountry: "PK"},
+		stranger.Hex(): {ID: stranger, HomeCountry: "PK"},
+	}}
+	svc := New(store, users, friends, nil, &fakeMedia{}, Options{RingTimeout: time.Minute})
+	started, err := svc.StartPrivateCall(context.Background(), StartPrivateInput{
+		CallerID: caller, CalleeID: callee.Hex(), MediaMode: "voice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AcceptCall(context.Background(), callee, started.Call.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.AddParticipants(context.Background(), AddParticipantsInput{
+		ActorID: caller, CallID: started.Call.ID, UserIDs: []string{stranger.Hex()},
+	})
+	if !errors.Is(err, ErrNotFriends) {
+		t.Fatalf("expected not friends, got %v", err)
+	}
+	// Pure 1:1 must remain private when add fails.
+	got, _ := store.FindByID(context.Background(), mustOID(started.Call.ID))
+	if got.Type != model.CallTypePrivate || len(got.Participants) != 2 {
+		t.Fatalf("call mutated on failed add: %#v", got)
+	}
+}
+
+func TestAddParticipantDeclineDoesNotEndConference(t *testing.T) {
+	t.Parallel()
+	caller, callee, third := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	svc, _, callID := conferenceTestService(caller, callee, third)
+	if _, err := svc.AddParticipants(context.Background(), AddParticipantsInput{
+		ActorID: caller, CallID: callID, UserIDs: []string{third.Hex()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	declined, err := svc.DeclineCall(context.Background(), third, callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if declined.Status != model.CallStatusActive {
+		t.Fatalf("decline must not end conference, status=%s", declined.Status)
+	}
+	activeThird, err := svc.GetActiveCall(context.Background(), third)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if activeThird != nil {
+		t.Fatalf("declined invitee should have no active call, got %#v", activeThird)
+	}
+}
+
+func TestAddParticipantIdempotentWhenAlreadyRinging(t *testing.T) {
+	t.Parallel()
+	caller, callee, third := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	svc, _, callID := conferenceTestService(caller, callee, third)
+	first, err := svc.AddParticipants(context.Background(), AddParticipantsInput{
+		ActorID: caller, CallID: callID, UserIDs: []string{third.Hex()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.AddParticipants(context.Background(), AddParticipantsInput{
+		ActorID: callee, CallID: callID, UserIDs: []string{third.Hex()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Participants) != len(first.Participants) {
+		t.Fatalf("idempotent add grew participants: %d -> %d", len(first.Participants), len(second.Participants))
+	}
+}
+
+func TestAddParticipantMarksBusyInvitee(t *testing.T) {
+	t.Parallel()
+	caller, callee, third, other := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	store := newMemStore()
+	friends := fakeFriends{friends: map[string]bool{
+		caller.Hex() + ":" + callee.Hex(): true,
+		caller.Hex() + ":" + third.Hex():  true,
+		third.Hex() + ":" + other.Hex():   true,
+	}}
+	users := fakeUsers{byID: map[string]*authmodel.User{
+		caller.Hex(): {ID: caller, HomeCountry: "PK"},
+		callee.Hex(): {ID: callee, HomeCountry: "PK"},
+		third.Hex():  {ID: third, HomeCountry: "PK"},
+		other.Hex():  {ID: other, HomeCountry: "PK"},
+	}}
+	svc := New(store, users, friends, nil, &fakeMedia{}, Options{RingTimeout: time.Minute})
+
+	// Put third in their own active private call.
+	busyStart, err := svc.StartPrivateCall(context.Background(), StartPrivateInput{
+		CallerID: third, CalleeID: other.Hex(), MediaMode: "voice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AcceptCall(context.Background(), other, busyStart.Call.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	main, err := svc.StartPrivateCall(context.Background(), StartPrivateInput{
+		CallerID: caller, CalleeID: callee.Hex(), MediaMode: "voice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AcceptCall(context.Background(), callee, main.Call.ID); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := svc.AddParticipants(context.Background(), AddParticipantsInput{
+		ActorID: caller, CallID: main.Call.ID, UserIDs: []string{third.Hex()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	for _, p := range updated.Participants {
+		if p.UserID == third.Hex() {
+			status = p.Status
+		}
+	}
+	if status != model.ParticipantStatusBusy {
+		t.Fatalf("expected busy invitee, got %s", status)
+	}
+	if updated.Type != model.CallTypeGroup {
+		t.Fatalf("type=%s", updated.Type)
+	}
+}
+
+func TestPrivateEndStillWorksWithoutAdd(t *testing.T) {
+	t.Parallel()
+	caller, callee := bson.NewObjectID(), bson.NewObjectID()
+	svc, _, _ := newTestService(caller, callee)
+	started, err := svc.StartPrivateCall(context.Background(), StartPrivateInput{
+		CallerID: caller, CalleeID: callee.Hex(), MediaMode: "voice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AcceptCall(context.Background(), callee, started.Call.ID); err != nil {
+		t.Fatal(err)
+	}
+	// No add → still private end path.
+	ended, err := svc.EndCall(context.Background(), callee, started.Call.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ended.Type != model.CallTypePrivate || ended.Status != model.CallStatusEnded {
+		t.Fatalf("unexpected %#v", ended)
 	}
 }

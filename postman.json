@@ -884,6 +884,18 @@
           }
         },
         {
+          "name": "Add Call Participants",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"user_ids\": [\"674a00000000000000000003\"]\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/calls/674e00000000000000000001/participants"
+          }
+        },
+        {
           "name": "Decline Call",
           "request": {
             "method": "POST",

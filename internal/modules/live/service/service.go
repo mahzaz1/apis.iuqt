@@ -219,6 +219,14 @@ type SignalInput struct {
 	Camera  *bool
 }
 
+// AddParticipantsInput invites users into an active call (WhatsApp-style
+// private → conference, or extra invitees on an existing group call).
+type AddParticipantsInput struct {
+	ActorID bson.ObjectID
+	CallID  string
+	UserIDs []string
+}
+
 // StartPrivateCall creates a private ringing call and LiveKit room.
 func (s *Service) StartPrivateCall(ctx context.Context, in StartPrivateInput) (*CallActionResponse, error) {
 	if s.media == nil {
@@ -442,6 +450,179 @@ func (s *Service) StartGroupCall(ctx context.Context, in StartGroupInput) (*Call
 		})
 	}
 	return s.actionWithToken(ctx, call, in.ActorID)
+}
+
+// AddParticipants invites one or more users into an active call.
+//
+// WhatsApp-style conference: on an active private call this converts type to
+// group (same LiveKit room, no conversation_id) so leave/join semantics apply
+// without disconnecting the original pair. Existing group/conversation calls
+// keep their conversation rules. Does not change 1:1 start/accept/end flows
+// unless a participant is explicitly added mid-call.
+func (s *Service) AddParticipants(ctx context.Context, in AddParticipantsInput) (*CallResponse, error) {
+	if len(in.UserIDs) == 0 {
+		return nil, fmt.Errorf("%w: user_ids is required", ErrInvalidInput)
+	}
+	call, err := s.loadCall(ctx, in.CallID)
+	if err != nil {
+		return nil, err
+	}
+	if call.Status != model.CallStatusActive {
+		return nil, fmt.Errorf("%w: can only add participants to an active call", ErrConflict)
+	}
+	actorPart, ok := call.FindParticipant(in.ActorID)
+	if !ok || actorPart.Status != model.ParticipantStatusJoined {
+		return nil, ErrForbidden
+	}
+
+	inviteeIDs, err := parseUniqueObjectIDs(in.UserIDs, "user_ids")
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range inviteeIDs {
+		if id == in.ActorID {
+			return nil, fmt.Errorf("%w: cannot invite yourself", ErrSelfCall)
+		}
+	}
+
+	var conv *chatmodel.Conversation
+	if call.Type == model.CallTypeGroup && call.ConversationID != nil {
+		if s.groups == nil {
+			return nil, ErrConversationNotFound
+		}
+		conv, err = s.groups.FindConversationByID(ctx, *call.ConversationID)
+		if err != nil {
+			return nil, err
+		}
+		if conv == nil || !conv.IsActive() {
+			return nil, ErrConversationNotFound
+		}
+		if !conv.IsActiveMember(in.ActorID) {
+			return nil, ErrNotGroupMember
+		}
+	}
+
+	actor, err := s.requireUser(ctx, in.ActorID)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	expected := call.Version
+	wasPrivate := call.Type == model.CallTypePrivate
+
+	inviteNotify := make([]bson.ObjectID, 0, len(inviteeIDs))
+	invitedUsers := make([]bson.ObjectID, 0, len(inviteeIDs))
+	addedAny := false
+
+	for _, inviteeID := range inviteeIDs {
+		if existing, found := call.FindParticipant(inviteeID); found {
+			switch existing.Status {
+			case model.ParticipantStatusJoined, model.ParticipantStatusRinging:
+				continue // already on the call
+			}
+			// Re-invite declined/left/missed/busy participants below.
+		}
+
+		invitee, err := s.requireUser(ctx, inviteeID)
+		if err != nil {
+			return nil, err
+		}
+
+		if conv != nil {
+			if !conv.IsActiveMember(inviteeID) {
+				return nil, fmt.Errorf("%w: invitee is not an active group member", ErrNotGroupMember)
+			}
+		} else {
+			friends, err := s.friends.AreFriends(ctx, in.ActorID, inviteeID)
+			if err != nil {
+				return nil, err
+			}
+			if !friends {
+				return nil, ErrNotFriends
+			}
+		}
+
+		status := model.ParticipantStatusRinging
+		busy, err := s.userBusy(ctx, inviteeID)
+		if err != nil {
+			return nil, err
+		}
+		if busy {
+			status = model.ParticipantStatusBusy
+		} else {
+			inviteNotify = append(inviteNotify, inviteeID)
+		}
+
+		if idx := indexOfParticipant(call, inviteeID); idx >= 0 {
+			call.Participants[idx].Role = model.ParticipantRoleMember
+			call.Participants[idx].Status = status
+			call.Participants[idx].InvitedAt = now
+			call.Participants[idx].JoinedAt = nil
+			call.Participants[idx].LeftAt = nil
+			call.Participants[idx].HomeCountry = invitee.HomeCountry
+			call.Participants[idx].LiveKitIdentity = inviteeID.Hex()
+		} else {
+			call.Participants = append(call.Participants, model.CallParticipant{
+				UserID: inviteeID, Role: model.ParticipantRoleMember, Status: status,
+				HomeCountry: invitee.HomeCountry, LiveKitIdentity: inviteeID.Hex(), InvitedAt: now,
+			})
+			call.ParticipantUserIDs = append(call.ParticipantUserIDs, inviteeID)
+		}
+		call.Countries = model.UniqueCountries(append(call.Countries, invitee.HomeCountry))
+		invitedUsers = append(invitedUsers, inviteeID)
+		addedAny = true
+	}
+
+	if !addedAny {
+		// All invitees already ringing/joined — return current call (idempotent).
+		return s.toCallResponse(ctx, call), nil
+	}
+
+	// Convert only when someone new is actually invited (keeps pure 1:1 otherwise).
+	converted := false
+	if wasPrivate {
+		call.Type = model.CallTypeGroup
+		converted = true
+	}
+
+	call.CallScope = model.ClassifyScope(call.Countries)
+	if len(inviteNotify) > 0 || hasRingingParticipant(call) {
+		call.RingingExpiresAt = now.Add(s.ringTTL)
+	}
+
+	updated, err := s.calls.ReplaceIfVersion(ctx, call, expected)
+	if err != nil {
+		return nil, mapRepoErr(err)
+	}
+
+	joinedIDs := joinedParticipantIDs(updated)
+	s.emit(updated, appws.EventCallUpdated, participantIDs(updated), map[string]any{
+		"call_id":   updated.ID.Hex(),
+		"call":      s.toCallResponse(ctx, updated),
+		"converted": converted,
+	})
+	if len(invitedUsers) > 0 {
+		s.emit(updated, appws.EventCallParticipantInvited, joinedIDs, map[string]any{
+			"call_id":          updated.ID.Hex(),
+			"invited_by":       in.ActorID.Hex(),
+			"invitee_user_ids": objectIDsToHex(invitedUsers),
+			"call":             s.toCallResponse(ctx, updated),
+		})
+	}
+	if len(inviteNotify) > 0 {
+		s.emit(updated, appws.EventCallIncoming, inviteNotify, incomingPayload(updated, actor))
+		push := notify.PushPayload{
+			Type: "incoming_call", CallID: updated.ID.Hex(), MediaMode: updated.MediaMode,
+			CallType: updated.Type, CallerID: actor.ID.Hex(), CallerName: displayOf(actor),
+			RingingExpiresAt: updated.RingingExpiresAt.Format(time.RFC3339),
+		}
+		if updated.ConversationID != nil {
+			push.ConversationID = updated.ConversationID.Hex()
+		}
+		_ = s.push.SendToUsers(ctx, inviteNotify, push)
+	}
+	return s.toCallResponse(ctx, updated), nil
 }
 
 // AcceptCall accepts a private ringing call.
@@ -1205,6 +1386,62 @@ func parseObjectID(raw, field string) (bson.ObjectID, error) {
 		return bson.ObjectID{}, fmt.Errorf("%w: %s must be a valid ObjectID", ErrInvalidInput, field)
 	}
 	return oid, nil
+}
+
+func parseUniqueObjectIDs(raw []string, field string) ([]bson.ObjectID, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: %s is required", ErrInvalidInput, field)
+	}
+	out := make([]bson.ObjectID, 0, len(raw))
+	seen := map[string]struct{}{}
+	for _, r := range raw {
+		id, err := parseObjectID(r, field)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[id.Hex()]; ok {
+			continue
+		}
+		seen[id.Hex()] = struct{}{}
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: %s is required", ErrInvalidInput, field)
+	}
+	return out, nil
+}
+
+func indexOfParticipant(call *model.Call, userID bson.ObjectID) int {
+	if call == nil {
+		return -1
+	}
+	for i, p := range call.Participants {
+		if p.UserID == userID {
+			return i
+		}
+	}
+	return -1
+}
+
+func joinedParticipantIDs(call *model.Call) []bson.ObjectID {
+	if call == nil {
+		return nil
+	}
+	out := make([]bson.ObjectID, 0, len(call.Participants))
+	for _, p := range call.Participants {
+		if p.Status == model.ParticipantStatusJoined {
+			out = append(out, p.UserID)
+		}
+	}
+	return out
+}
+
+func objectIDsToHex(ids []bson.ObjectID) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, id.Hex())
+	}
+	return out
 }
 
 func parsePagination(limitRaw, offsetRaw string) (int64, int64, error) {

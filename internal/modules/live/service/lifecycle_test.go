@@ -470,32 +470,77 @@ func TestGroupLeaveDoesNotEndWhileOthersRemain(t *testing.T) {
 	if _, err := svc.JoinCall(context.Background(), member, started.Call.ID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := svc.JoinCall(context.Background(), other, started.Call.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 3 joined → one leave keeps conference between the other two.
 	left, err := svc.LeaveCall(context.Background(), host, started.Call.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if left.Status != model.CallStatusActive {
-		t.Fatalf("host leave should keep call active, status=%s", left.Status)
+		t.Fatalf("leave with 2+ remaining should keep call active, status=%s", left.Status)
+	}
+	n := 0
+	for _, p := range left.Participants {
+		if p.Status == model.ParticipantStatusJoined {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("expected 2 joined after leave, got %d", n)
 	}
 
-	// Declined invitee must not be treated as busy / active.
-	if _, err := svc.DeclineCall(context.Background(), other, started.Call.ID); err != nil {
-		t.Fatal(err)
-	}
-	activeForOther, err := svc.GetActiveCall(context.Background(), other)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if activeForOther != nil {
-		t.Fatalf("declined invitee should have no active call, got %#v", activeForOther)
-	}
-
+	// 2 joined → leave ends call for both (cannot leave one person alone).
 	last, err := svc.LeaveCall(context.Background(), member, started.Call.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if last.Status != model.CallStatusEnded {
-		t.Fatalf("last leave should end call, status=%s", last.Status)
+		t.Fatalf("leave with only 1 remaining should end call, status=%s", last.Status)
+	}
+}
+
+func TestLeaveWithOnlyTwoJoinedEndsCall(t *testing.T) {
+	t.Parallel()
+	host, member, other := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	convID := bson.NewObjectID()
+	active := true
+	groups := fakeGroups{byID: map[string]*chatmodel.Conversation{
+		convID.Hex(): {
+			ID: convID, Type: chatmodel.ConversationTypeGroup, Active: &active,
+			Members: []chatmodel.GroupMember{
+				{UserID: host, Role: chatmodel.GroupRoleAdmin},
+				{UserID: member, Role: chatmodel.GroupRoleMember},
+				{UserID: other, Role: chatmodel.GroupRoleMember},
+			},
+		},
+	}}
+	users := fakeUsers{byID: map[string]*authmodel.User{
+		host.Hex():   {ID: host, HomeCountry: "PK"},
+		member.Hex(): {ID: member, HomeCountry: "CN"},
+		other.Hex():  {ID: other, HomeCountry: "US"},
+	}}
+	svc := New(newMemStore(), users, fakeFriends{}, groups, &fakeMedia{}, Options{RingTimeout: time.Minute})
+	started, err := svc.StartGroupCall(context.Background(), StartGroupInput{
+		ActorID: host, ConversationID: convID.Hex(), MediaMode: "voice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.JoinCall(context.Background(), member, started.Call.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Decline the third so only 2 are joined.
+	if _, err := svc.DeclineCall(context.Background(), other, started.Call.ID); err != nil {
+		t.Fatal(err)
+	}
+	ended, err := svc.LeaveCall(context.Background(), host, started.Call.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ended.Status != model.CallStatusEnded {
+		t.Fatalf("2-person leave must end call, status=%s", ended.Status)
 	}
 }
 
@@ -572,8 +617,8 @@ func TestAddParticipantConvertsPrivateToConference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.Type != model.CallTypeGroup {
-		t.Fatalf("expected group after add, got %s", updated.Type)
+	if updated.Type != model.CallTypePrivate {
+		t.Fatalf("expected private until invitee accepts, got %s", updated.Type)
 	}
 	if updated.LiveKitRoomName != roomBefore {
 		t.Fatal("LiveKit room must stay the same so original pair stays connected")
@@ -601,17 +646,28 @@ func TestAddParticipantConvertsPrivateToConference(t *testing.T) {
 	if joined.Call.Status != model.CallStatusActive {
 		t.Fatalf("status=%s", joined.Call.Status)
 	}
+	if joined.Call.Type != model.CallTypeGroup {
+		t.Fatalf("expected group after invitee accepts, got %s", joined.Call.Type)
+	}
 	if joined.LiveKit == nil || joined.LiveKit.RoomName != roomBefore {
 		t.Fatalf("third should join same room, livekit=%#v", joined.LiveKit)
 	}
 
-	// Original caller leaving must not end the conference while others remain.
+	// Original caller leaving with 2 others joined keeps the conference.
 	left, err := svc.LeaveCall(context.Background(), caller, callID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if left.Status != model.CallStatusActive {
 		t.Fatalf("status after host leave=%s", left.Status)
+	}
+	// Now only 2 remain — next leave ends for both.
+	ended, err := svc.LeaveCall(context.Background(), callee, callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ended.Status != model.CallStatusEnded {
+		t.Fatalf("2-person conference leave should end call, status=%s", ended.Status)
 	}
 }
 
@@ -776,8 +832,29 @@ func TestAddParticipantMarksBusyInvitee(t *testing.T) {
 	if status != model.ParticipantStatusBusy {
 		t.Fatalf("expected busy invitee, got %s", status)
 	}
-	if updated.Type != model.CallTypeGroup {
-		t.Fatalf("type=%s", updated.Type)
+	if updated.Type != model.CallTypePrivate {
+		t.Fatalf("busy invite must keep private type, got %s", updated.Type)
+	}
+}
+
+func TestMidCallDeclineKeepsPrivateUntilAccept(t *testing.T) {
+	t.Parallel()
+	caller, callee, third := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	svc, _, callID := conferenceTestService(caller, callee, third)
+	if _, err := svc.AddParticipants(context.Background(), AddParticipantsInput{
+		ActorID: caller, CallID: callID, UserIDs: []string{third.Hex()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	declined, err := svc.DeclineCall(context.Background(), third, callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if declined.Status != model.CallStatusActive {
+		t.Fatalf("decline must not end private call, status=%s", declined.Status)
+	}
+	if declined.Type != model.CallTypePrivate {
+		t.Fatalf("must stay private after decline, type=%s", declined.Type)
 	}
 }
 

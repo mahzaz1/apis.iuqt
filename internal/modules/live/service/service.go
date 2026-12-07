@@ -454,11 +454,10 @@ func (s *Service) StartGroupCall(ctx context.Context, in StartGroupInput) (*Call
 
 // AddParticipants invites one or more users into an active call.
 //
-// WhatsApp-style conference: on an active private call this converts type to
-// group (same LiveKit room, no conversation_id) so leave/join semantics apply
-// without disconnecting the original pair. Existing group/conversation calls
-// keep their conversation rules. Does not change 1:1 start/accept/end flows
-// unless a participant is explicitly added mid-call.
+// WhatsApp-style: inviting into an active private call keeps type=private while
+// the invitee is ringing. The call becomes group only when an invitee joins
+// (see JoinCall). Decline/miss of a mid-call invite does not end the private call.
+// Existing group/conversation calls keep their conversation rules.
 func (s *Service) AddParticipants(ctx context.Context, in AddParticipantsInput) (*CallResponse, error) {
 	if len(in.UserIDs) == 0 {
 		return nil, fmt.Errorf("%w: user_ids is required", ErrInvalidInput)
@@ -579,12 +578,7 @@ func (s *Service) AddParticipants(ctx context.Context, in AddParticipantsInput) 
 		return s.toCallResponse(ctx, call), nil
 	}
 
-	// Convert only when someone new is actually invited (keeps pure 1:1 otherwise).
-	converted := false
-	if wasPrivate {
-		call.Type = model.CallTypeGroup
-		converted = true
-	}
+	// Stay private until an invitee actually joins (WhatsApp mid-call add).
 
 	call.CallScope = model.ClassifyScope(call.Countries)
 	if len(inviteNotify) > 0 || hasRingingParticipant(call) {
@@ -598,9 +592,10 @@ func (s *Service) AddParticipants(ctx context.Context, in AddParticipantsInput) 
 
 	joinedIDs := joinedParticipantIDs(updated)
 	s.emit(updated, appws.EventCallUpdated, participantIDs(updated), map[string]any{
-		"call_id":   updated.ID.Hex(),
-		"call":      s.toCallResponse(ctx, updated),
-		"converted": converted,
+		"call_id":             updated.ID.Hex(),
+		"call":                s.toCallResponse(ctx, updated),
+		"converted":           false,
+		"pending_conference":  wasPrivate && updated.Type == model.CallTypePrivate,
 	})
 	if len(invitedUsers) > 0 {
 		s.emit(updated, appws.EventCallParticipantInvited, joinedIDs, map[string]any{
@@ -660,14 +655,16 @@ func (s *Service) AcceptCall(ctx context.Context, actorID bson.ObjectID, callID 
 	return s.actionWithToken(ctx, updated, actorID)
 }
 
-// JoinCall joins a group call invite.
+// JoinCall joins a group call invite, or accepts a mid-call invite on an
+// active private call (which then converts to group — WhatsApp conference).
 func (s *Service) JoinCall(ctx context.Context, actorID bson.ObjectID, callID string) (*CallActionResponse, error) {
 	call, err := s.loadCall(ctx, callID)
 	if err != nil {
 		return nil, err
 	}
-	if call.Type != model.CallTypeGroup {
-		return nil, fmt.Errorf("%w: use accept for private calls", ErrInvalidInput)
+	midPrivateInvite := call.Type == model.CallTypePrivate && call.Status == model.CallStatusActive
+	if call.Type != model.CallTypeGroup && !midPrivateInvite {
+		return nil, fmt.Errorf("%w: use accept for private ringing calls", ErrInvalidInput)
 	}
 	if call.Status != model.CallStatusRinging && call.Status != model.CallStatusActive {
 		return nil, ErrConflict
@@ -693,6 +690,7 @@ func (s *Service) JoinCall(ctx context.Context, actorID bson.ObjectID, callID st
 	}
 	now := time.Now().UTC()
 	expected := call.Version
+	wasPrivate := call.Type == model.CallTypePrivate
 	for i := range call.Participants {
 		if call.Participants[i].UserID == actorID {
 			call.Participants[i].Status = model.ParticipantStatusJoined
@@ -703,13 +701,28 @@ func (s *Service) JoinCall(ctx context.Context, actorID bson.ObjectID, callID st
 		call.Status = model.CallStatusActive
 		call.AnsweredAt = &now
 	}
+	converted := false
+	if wasPrivate {
+		// First mid-call accept turns the private call into a conference.
+		call.Type = model.CallTypeGroup
+		converted = true
+	}
 	updated, err := s.calls.ReplaceIfVersion(ctx, call, expected)
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	s.emit(updated, appws.EventCallParticipantJoined, otherParticipantIDs(updated, actorID), map[string]any{
+	payload := map[string]any{
 		"call_id": updated.ID.Hex(), "user_id": actorID.Hex(), "call": s.toCallResponse(ctx, updated),
-	})
+	}
+	if converted {
+		payload["converted"] = true
+	}
+	s.emit(updated, appws.EventCallParticipantJoined, otherParticipantIDs(updated, actorID), payload)
+	if converted {
+		s.emit(updated, appws.EventCallUpdated, participantIDs(updated), map[string]any{
+			"call_id": updated.ID.Hex(), "call": s.toCallResponse(ctx, updated), "converted": true,
+		})
+	}
 	return s.actionWithToken(ctx, updated, actorID)
 }
 
@@ -734,7 +747,10 @@ func (s *Service) DeclineCall(ctx context.Context, actorID bson.ObjectID, callID
 			call.Participants[i].LeftAt = &now
 		}
 	}
-	if call.Type == model.CallTypePrivate {
+	// Classic private ringing decline ends the call. Mid-call invite decline on an
+	// already-active private call (or any group call) only drops that invitee.
+	endWhole := call.Type == model.CallTypePrivate && call.Status == model.CallStatusRinging
+	if endWhole {
 		call.Status = model.CallStatusEnded
 		call.EndedReason = model.EndedReasonDeclined
 		call.EndedAt = &now
@@ -743,14 +759,16 @@ func (s *Service) DeclineCall(ctx context.Context, actorID bson.ObjectID, callID
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	if updated.Type == model.CallTypePrivate {
+	if endWhole {
 		s.emit(updated, appws.EventCallDeclined, participantIDs(updated), callPayload(updated, nil))
 		s.emit(updated, appws.EventCallEnded, participantIDs(updated), callPayload(updated, nil))
 		s.cleanupRoom(ctx, updated)
 		_ = s.push.SendToUsers(ctx, []bson.ObjectID{updated.CreatedBy}, notify.PushPayload{Type: "call_ended", CallID: updated.ID.Hex()})
 	} else {
 		s.emit(updated, appws.EventCallParticipantDeclined, otherParticipantIDs(updated, actorID), map[string]any{
-			"call_id": updated.ID.Hex(), "user_id": actorID.Hex(),
+			"call_id": updated.ID.Hex(),
+			"user_id": actorID.Hex(),
+			"call":    s.toCallResponse(ctx, updated),
 		})
 	}
 	return s.toCallResponse(ctx, updated), nil
@@ -804,6 +822,10 @@ func (s *Service) CancelCall(ctx context.Context, actorID bson.ObjectID, callID 
 }
 
 // LeaveCall lets a joined group participant leave.
+//
+// WhatsApp-style: if more than 2 people remain joined after leave, the call
+// continues. If leaving would leave 0 or 1 joined participant, the whole call
+// ends for everyone (a 2-person conference cannot continue with one person).
 func (s *Service) LeaveCall(ctx context.Context, actorID bson.ObjectID, callID string) (*CallResponse, error) {
 	call, err := s.loadCall(ctx, callID)
 	if err != nil {
@@ -830,8 +852,19 @@ func (s *Service) LeaveCall(ctx context.Context, actorID bson.ObjectID, callID s
 			joinedLeft++
 		}
 	}
-	endAll := joinedLeft == 0
+	// Keep conference alive only while at least 2 people are still in the call.
+	endAll := joinedLeft <= 1
 	if endAll {
+		for i := range call.Participants {
+			switch call.Participants[i].Status {
+			case model.ParticipantStatusJoined:
+				call.Participants[i].Status = model.ParticipantStatusLeft
+				call.Participants[i].LeftAt = &now
+			case model.ParticipantStatusRinging:
+				call.Participants[i].Status = model.ParticipantStatusMissed
+				call.Participants[i].LeftAt = &now
+			}
+		}
 		call.Status = model.CallStatusEnded
 		call.EndedReason = model.EndedReasonCompleted
 		call.EndedAt = &now
@@ -845,11 +878,14 @@ func (s *Service) LeaveCall(ctx context.Context, actorID bson.ObjectID, callID s
 		_ = s.media.RemoveParticipant(ctx, updated.LiveKitRoomName, actorID.Hex())
 	}
 	s.emit(updated, appws.EventCallParticipantLeft, otherParticipantIDs(updated, actorID), map[string]any{
-		"call_id": updated.ID.Hex(), "user_id": actorID.Hex(),
+		"call_id": updated.ID.Hex(),
+		"user_id": actorID.Hex(),
+		"call":    s.toCallResponse(ctx, updated),
 	})
 	if endAll {
 		s.emit(updated, appws.EventCallEnded, participantIDs(updated), callPayload(updated, nil))
 		s.cleanupRoom(ctx, updated)
+		_ = s.push.SendToUsers(ctx, participantIDs(updated), notify.PushPayload{Type: "call_ended", CallID: updated.ID.Hex()})
 	}
 	return s.toCallResponse(ctx, updated), nil
 }
@@ -1070,7 +1106,8 @@ func (s *Service) SweepMissedCalls(ctx context.Context) (int, error) {
 			continue
 		}
 		endedWhole := false
-		if call.Type == model.CallTypePrivate {
+		if call.Type == model.CallTypePrivate && call.Status == model.CallStatusRinging {
+			// Classic unanswered private ring — end the whole call.
 			call.Status = model.CallStatusEnded
 			call.EndedReason = model.EndedReasonMissed
 			call.EndedAt = &now
@@ -1081,6 +1118,9 @@ func (s *Service) SweepMissedCalls(ctx context.Context) (int, error) {
 				}
 			}
 			endedWhole = true
+		} else if call.Type == model.CallTypePrivate && call.Status == model.CallStatusActive {
+			// Mid-call invite timed out — keep the original private call alive.
+			endedWhole = false
 		} else if call.JoinedCount() == 0 {
 			call.Status = model.CallStatusEnded
 			call.EndedReason = model.EndedReasonMissed
@@ -1537,11 +1577,14 @@ func callPayload(call *model.Call, _ *authmodel.User) map[string]any {
 
 func incomingPayload(call *model.Call, caller *authmodel.User) map[string]any {
 	payload := map[string]any{
-		"call_id":             call.ID.Hex(),
-		"type":                call.Type,
-		"media_mode":          call.MediaMode,
-		"call_scope":          call.CallScope,
-		"ringing_expires_at":  call.RingingExpiresAt.UTC().Format(time.RFC3339),
+		"call_id":            call.ID.Hex(),
+		"type":               call.Type,
+		"status":             call.Status,
+		"media_mode":         call.MediaMode,
+		"call_scope":         call.CallScope,
+		"ringing_expires_at": call.RingingExpiresAt.UTC().Format(time.RFC3339),
+		// Clients should Join (not Accept) for mid-call invites on an active private call.
+		"mid_call_invite": call.Type == model.CallTypePrivate && call.Status == model.CallStatusActive,
 		"caller": map[string]any{
 			"user_id":       caller.ID.Hex(),
 			"username":      optStr(caller.Username),

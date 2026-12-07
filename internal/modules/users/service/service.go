@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
+	"io"
 	"regexp"
 	"strings"
 	"time"
@@ -12,6 +12,8 @@ import (
 
 	"apis.iuqt/internal/modules/auth/model"
 	authrepo "apis.iuqt/internal/modules/auth/repository"
+	mediamodel "apis.iuqt/internal/modules/media/model"
+	mediaservice "apis.iuqt/internal/modules/media/service"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -28,12 +30,16 @@ var (
 )
 
 const (
-	minUsernameLen     = 3
-	maxUsernameLen     = 30
-	maxDisplayNameLen  = 50
-	maxAddressLen      = 200
-	maxProfileImageLen = 500
+	minUsernameLen    = 3
+	maxUsernameLen    = 30
+	maxDisplayNameLen = 50
+	maxAddressLen     = 200
 )
+
+// MediaUploader uploads avatar files using the shared local media stack.
+type MediaUploader interface {
+	Upload(ctx context.Context, in mediaservice.UploadInput) (*mediaservice.UploadResult, error)
+}
 
 var (
 	usernamePattern    = regexp.MustCompile(`^[a-z0-9_]+$`)
@@ -50,12 +56,14 @@ var (
 
 // Service holds user profile business logic.
 type Service struct {
-	repo *authrepo.Repository
+	repo  *authrepo.Repository
+	media MediaUploader
 }
 
 // New creates a users/profile service backed by the shared users collection.
-func New(repo *authrepo.Repository) *Service {
-	return &Service{repo: repo}
+// media may be nil; multipart avatar upload on UpdateMyProfile then returns invalid input.
+func New(repo *authrepo.Repository, media MediaUploader) *Service {
+	return &Service{repo: repo, media: media}
 }
 
 // ProfileResponse is the authenticated user's private profile.
@@ -71,11 +79,12 @@ type ProfileResponse struct {
 	EmailVerified bool      `json:"email_verified"`
 	Username      *string   `json:"username"`
 	DisplayName   *string   `json:"display_name"`
-	ProfileImage  *string   `json:"profile_image"`
-	Gender        *string   `json:"gender"`
-	Address       *string   `json:"address"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ProfileImage        *string   `json:"profile_image"`
+	ProfileImageMediaID *string   `json:"profile_image_media_id,omitempty"`
+	Gender              *string   `json:"gender"`
+	Address             *string   `json:"address"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // UpdateProfileInput is a partial profile update. Nil pointer means "not supplied".
@@ -83,9 +92,12 @@ type UpdateProfileInput struct {
 	UserID       bson.ObjectID
 	Username     *string
 	DisplayName  *string
-	ProfileImage *string
+	ProfileImage *string // empty string clears avatar; non-empty URL is rejected
 	Gender       *string
 	Address      *string
+	// AvatarFile is an optional local image upload (multipart field "file").
+	AvatarFile     io.Reader
+	AvatarFilename string
 }
 
 // UsernameAvailabilityResponse reports whether a username can be claimed.
@@ -180,15 +192,35 @@ func (s *Service) UpdateMyProfile(ctx context.Context, in UpdateProfileInput) (*
 		setFields["display_name"] = displayName
 	}
 
-	if in.ProfileImage != nil {
+	if in.AvatarFile != nil {
+		if s.media == nil {
+			return nil, fmt.Errorf("%w: media upload is unavailable", ErrInvalidInput)
+		}
+		uploaded, err := s.media.Upload(ctx, mediaservice.UploadInput{
+			OwnerID:          in.UserID,
+			OriginalFilename: in.AvatarFilename,
+			Reader:           in.AvatarFile,
+			Purpose:          mediamodel.PurposeProfile,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if uploaded.Category != mediamodel.CategoryImage {
+			return nil, fmt.Errorf("%w: profile avatar must be an image", ErrInvalidInput)
+		}
+		mediaOID, err := bson.ObjectIDFromHex(uploaded.MediaID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid media id", ErrInvalidInput)
+		}
+		setFields["profile_image"] = uploaded.URL
+		setFields["profile_image_media_id"] = mediaOID
+	} else if in.ProfileImage != nil {
 		imageURL := strings.TrimSpace(*in.ProfileImage)
 		if imageURL == "" {
 			unsetFields["profile_image"] = ""
+			unsetFields["profile_image_media_id"] = ""
 		} else {
-			if err := validateCloudinaryURL(imageURL); err != nil {
-				return nil, err
-			}
-			setFields["profile_image"] = imageURL
+			return nil, fmt.Errorf("%w: profile_image URL is not accepted; send multipart field \"file\" on PATCH /api/v1/profile/me", ErrInvalidInput)
 		}
 	}
 
@@ -354,24 +386,6 @@ func normalizePhoneInput(phone, countryCode string) (string, string, error) {
 	return phone, countryCode, nil
 }
 
-func validateCloudinaryURL(raw string) error {
-	if utf8.RuneCountInString(raw) > maxProfileImageLen {
-		return fmt.Errorf("%w: profile_image URL is too long", ErrInvalidInput)
-	}
-	parsed, err := url.ParseRequestURI(raw)
-	if err != nil {
-		return fmt.Errorf("%w: profile_image must be a valid URL", ErrInvalidInput)
-	}
-	if parsed.Scheme != "https" {
-		return fmt.Errorf("%w: profile_image must use https", ErrInvalidInput)
-	}
-	host := strings.ToLower(parsed.Hostname())
-	if host != "res.cloudinary.com" && !strings.HasSuffix(host, ".cloudinary.com") {
-		return fmt.Errorf("%w: profile_image must be a Cloudinary URL", ErrInvalidInput)
-	}
-	return nil
-}
-
 func toPublicUserResponse(user *model.User) *PublicUserResponse {
 	resp := &PublicUserResponse{ID: user.ID.Hex()}
 	if user.Username != "" {
@@ -415,6 +429,10 @@ func toProfileResponse(user *model.User) *ProfileResponse {
 	if user.ProfileImage != "" {
 		profileImage := user.ProfileImage
 		profile.ProfileImage = &profileImage
+	}
+	if user.ProfileImageMediaID != nil && !user.ProfileImageMediaID.IsZero() {
+		mediaID := user.ProfileImageMediaID.Hex()
+		profile.ProfileImageMediaID = &mediaID
 	}
 	if user.Gender != "" {
 		gender := user.Gender

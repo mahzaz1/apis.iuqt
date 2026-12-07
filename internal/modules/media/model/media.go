@@ -18,6 +18,12 @@ const (
 	StorageProviderLocal = "local"
 )
 
+// Media purpose values.
+const (
+	// PurposeProfile marks an upload as a user avatar. Any authenticated user may read it.
+	PurposeProfile = "profile"
+)
+
 // Media is uploaded file metadata stored in MongoDB.
 // Binary content lives in the configured storage provider, not in MongoDB.
 // Internal storage location fields use json:"-" so accidental JSON encoding
@@ -26,6 +32,7 @@ type Media struct {
 	ID               bson.ObjectID `bson:"_id,omitempty" json:"id"`
 	OwnerID          bson.ObjectID `bson:"owner_id" json:"owner_id"`
 	Category         string        `bson:"category" json:"category"`
+	Purpose          string        `bson:"purpose,omitempty" json:"purpose,omitempty"`
 	OriginalFilename string        `bson:"original_filename" json:"original_filename,omitempty"`
 	StoredFilename   string        `bson:"stored_filename" json:"-"`
 	MIMEType         string        `bson:"mime_type" json:"mime_type"`

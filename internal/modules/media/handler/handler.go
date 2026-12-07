@@ -29,6 +29,8 @@ func New(svc *service.Service, tokens *token.Manager) *Handler {
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/media/upload", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.Upload)))
 	mux.Handle("GET /api/v1/media/{media_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.Get)))
+	// Public avatar images for <img src> without Bearer (profile purpose only).
+	mux.HandleFunc("GET /api/v1/media/public/{media_id}", h.GetPublicProfile)
 }
 
 // Upload accepts a single multipart file and stores it for the authenticated user.
@@ -92,6 +94,23 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(opened.FileSize, 10))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, opened.Body)
+}
+
+// GetPublicProfile streams a profile-purpose image without auth (safe for <img src>).
+func (h *Handler) GetPublicProfile(w http.ResponseWriter, r *http.Request) {
+	opened, err := h.service.OpenPublicProfile(r.Context(), r.PathValue("media_id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	defer opened.Body.Close()
+
+	w.Header().Set("Content-Type", opened.MIMEType)
+	w.Header().Set("Content-Length", strconv.FormatInt(opened.FileSize, 10))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, opened.Body)
 }

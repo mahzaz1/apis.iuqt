@@ -22,9 +22,12 @@ type User struct {
 	// Profile fields. Username is stored normalized (lowercase, trimmed).
 	Username     string `bson:"username,omitempty" json:"username,omitempty"`
 	DisplayName  string `bson:"display_name,omitempty" json:"display_name,omitempty"`
+	// ProfileImage is a client-facing path/URL for the avatar (local media path preferred).
 	ProfileImage string `bson:"profile_image,omitempty" json:"profile_image,omitempty"`
-	Gender       string `bson:"gender,omitempty" json:"gender,omitempty"`
-	Address      string `bson:"address,omitempty" json:"address,omitempty"`
+	// ProfileImageMediaID links to the local media document when the avatar was uploaded to this server.
+	ProfileImageMediaID *bson.ObjectID `bson:"profile_image_media_id,omitempty" json:"profile_image_media_id,omitempty"`
+	Gender              string         `bson:"gender,omitempty" json:"gender,omitempty"`
+	Address             string         `bson:"address,omitempty" json:"address,omitempty"`
 
 	// LastSeenAt is set when the user goes fully offline (no active WebSocket).
 	// Null/omitted while online or if they have never connected.

@@ -160,8 +160,6 @@ func run() error {
 		LogCodes:       cfg.AppEnv == "development",
 	})
 	authHTTP := authhandler.New(svc, tokenManager)
-	usersSvc := usersservice.New(repo)
-	usersHTTP := usershandler.New(usersSvc, tokenManager)
 	friendsSvc := friendsservice.New(friendsRepo, repo)
 	friendsHTTP := friendshandler.New(friendsSvc, tokenManager)
 	chatHub := appws.NewHubWithPresence(appws.HubOptions{
@@ -179,6 +177,8 @@ func run() error {
 		Access:         chatRepo,
 	})
 	mediaHTTP := mediahandler.New(mediaSvc, tokenManager)
+	usersSvc := usersservice.New(repo, mediaSvc)
+	usersHTTP := usershandler.New(usersSvc, tokenManager, cfg.MediaMaxUploadBytes)
 
 	chatSvc := chatservice.New(chatRepo, repo, onlineStatus, mediaRepo)
 	chatHub.SetPresenceObserver(appws.NewPresenceFanout(repo, friendsRepo, chatHub))

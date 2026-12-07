@@ -34,7 +34,7 @@ IUQT is a social / messaging backend. Today it supports:
 | Module | What it does |
 |--------|----------------|
 | **Auth** | Phone OTP register & login, JWT sessions, optional email bind |
-| **Profile** | Username, display name, photo URL, gender, address |
+| **Profile** | Username, display name, local photo upload, gender, address |
 | **Users** | Search people by username or phone |
 | **Friends** | Friend requests, accept/reject/cancel, friends list, unfriend |
 | **Media** | Authenticated upload & download of image / video / audio files |
@@ -566,11 +566,12 @@ Same private profile document as `/auth/me`, with update + username check.
 {
   "username": "ahzaz",
   "display_name": "Ahzaz",
-  "profile_image": "https://res.cloudinary.com/demo/image/upload/sample.jpg",
   "gender": "male",
   "address": "Karachi, Pakistan"
 }
 ```
+
+Also accepts **`multipart/form-data`** (for phone image upload) with the same text fields plus optional `file` (image). Example fields: `username`, `display_name`, `gender`, `address`, `file`.
 
 **Rules**
 
@@ -579,8 +580,11 @@ Same private profile document as `/auth/me`, with update + username check.
 | First create | Must send both `username` and `display_name` |
 | `username` | 3–30 chars, `[a-z0-9_]`, stored lowercase |
 | `gender` | `male` \| `female` \| `non_binary` \| `prefer_not_to_say` \| `other` |
-| `profile_image` | HTTPS Cloudinary URL only (`res.cloudinary.com` or `*.cloudinary.com`). Empty string clears |
+| Avatar | Multipart field `file` (image only) — stored locally like chat media; `profile_image` becomes `/api/v1/media/public/{media_id}` |
+| `profile_image` | Empty string clears avatar. Non-empty URL is **rejected** (upload `file` instead) |
 | Empty `gender` / `address` | Clears that field |
+
+`GET /api/v1/media/public/{media_id}` serves profile avatars for `<img src>` (profile-purpose images only).
 
 **Success 200** — full `ProfileResponse`.
 
@@ -1611,7 +1615,7 @@ Every implemented HTTP route:
 | 10 | POST | `/api/v1/auth/email/verify` | Bearer |
 | 11 | POST | `/api/v1/auth/email/resend-code` | Bearer |
 | 12 | GET | `/api/v1/profile/me` | Bearer |
-| 13 | PATCH | `/api/v1/profile/me` | Bearer |
+| 13 | PATCH | `/api/v1/profile/me` | Bearer (JSON or multipart with optional `file`) |
 | 14 | GET | `/api/v1/profile/username/check` | Bearer |
 | 15 | GET | `/api/v1/users/search` | Bearer |
 | 16 | POST | `/api/v1/friends/requests` | Bearer |
@@ -1624,6 +1628,7 @@ Every implemented HTTP route:
 | 23 | DELETE | `/api/v1/friends/{user_id}` | Bearer |
 | 24 | GET | `/api/v1/friends/status/{user_id}` | Bearer |
 | 25 | POST | `/api/v1/media/upload` | Bearer |
+| 25a | GET | `/api/v1/media/public/{media_id}` | Public (profile avatars only) |
 | 26 | GET | `/api/v1/media/{media_id}` | Bearer |
 | 27 | GET | `/api/v1/chat/conversations` | Bearer |
 | 28 | POST | `/api/v1/chat/conversations` | Bearer |
@@ -1764,7 +1769,7 @@ These are **not** available as APIs today:
 |------|--------|
 | Live streaming rooms | Not implemented (calls use LiveKit; streaming is separate) |
 | Block / unblock users | Not implemented |
-| Cloudinary upload API | Profile accepts Cloudinary **URL string** only; chat media is local auth download |
+| Cloudinary upload API | Removed — profile photos upload via multipart `file` on `PATCH /api/v1/profile/me` |
 | Cross-region NATS fanout | Not wired into current API process |
 | Production SMS OTP | Fixed development OTP only |
 | Password / forgot password | Out of scope |

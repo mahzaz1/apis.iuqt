@@ -284,6 +284,39 @@ func TestOpenForUserOwnerSharedAndDenied(t *testing.T) {
 	}
 }
 
+func TestProfileAvatarPublicAccess(t *testing.T) {
+	t.Parallel()
+
+	owner := bson.NewObjectID()
+	other := bson.NewObjectID()
+	svc := New(newMemRepo(), newMemStorage(), Config{MaxUploadBytes: 1024})
+
+	uploaded, err := svc.Upload(t.Context(), UploadInput{
+		OwnerID:          owner,
+		OriginalFilename: "avatar.jpg",
+		Reader:           bytes.NewReader([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00}),
+		Purpose:          model.PurposeProfile,
+	})
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if !strings.HasPrefix(uploaded.URL, "/api/v1/media/public/") {
+		t.Fatalf("expected public profile URL, got %q", uploaded.URL)
+	}
+
+	opened, err := svc.OpenForUser(t.Context(), other, uploaded.MediaID)
+	if err != nil {
+		t.Fatalf("any auth user should open profile media: %v", err)
+	}
+	_ = opened.Body.Close()
+
+	pub, err := svc.OpenPublicProfile(t.Context(), uploaded.MediaID)
+	if err != nil {
+		t.Fatalf("public profile open: %v", err)
+	}
+	_ = pub.Body.Close()
+}
+
 func TestSanitizeOriginalFilename(t *testing.T) {
 	t.Parallel()
 

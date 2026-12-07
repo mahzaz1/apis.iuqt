@@ -84,6 +84,8 @@ type UploadInput struct {
 	OwnerID          bson.ObjectID
 	OriginalFilename string
 	Reader           io.Reader
+	// Purpose is optional. Use model.PurposeProfile for avatars (any auth user may download).
+	Purpose string
 }
 
 // UploadResult is the API-safe upload response.
@@ -151,9 +153,15 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (*UploadResult, er
 		return nil, err
 	}
 
+	purpose := strings.TrimSpace(in.Purpose)
+	if purpose != "" && purpose != model.PurposeProfile {
+		return nil, fmt.Errorf("%w: unsupported media purpose", ErrInvalidInput)
+	}
+
 	media := &model.Media{
 		OwnerID:          in.OwnerID,
 		Category:         detected.Category,
+		Purpose:          purpose,
 		OriginalFilename: originalName,
 		StoredFilename:   storedName,
 		MIMEType:         detected.MIMEType,
@@ -168,12 +176,17 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (*UploadResult, er
 		return nil, err
 	}
 
+	url := mediaURL(media.ID)
+	if purpose == model.PurposeProfile {
+		url = profileMediaURL(media.ID)
+	}
+
 	return &UploadResult{
 		MediaID:  media.ID.Hex(),
 		Category: media.Category,
 		MIMEType: media.MIMEType,
 		FileSize: media.FileSize,
-		URL:      mediaURL(media.ID),
+		URL:      url,
 	}, nil
 }
 
@@ -205,15 +218,20 @@ func (s *Service) OpenForUser(ctx context.Context, userID bson.ObjectID, mediaID
 	}
 
 	if media.OwnerID != userID {
-		allowed := false
-		if s.access != nil {
-			allowed, err = s.access.HasSharedMediaMessage(ctx, userID, oid)
-			if err != nil {
-				return nil, err
+		// Profile avatars are readable by any authenticated user (friends lists, chat headers).
+		if media.Purpose == model.PurposeProfile {
+			// allowed
+		} else {
+			allowed := false
+			if s.access != nil {
+				allowed, err = s.access.HasSharedMediaMessage(ctx, userID, oid)
+				if err != nil {
+					return nil, err
+				}
 			}
-		}
-		if !allowed {
-			return nil, ErrForbidden
+			if !allowed {
+				return nil, ErrForbidden
+			}
 		}
 	}
 
@@ -235,6 +253,41 @@ func (s *Service) OpenForUser(ctx context.Context, userID bson.ObjectID, mediaID
 
 func mediaURL(id bson.ObjectID) string {
 	return "/api/v1/media/" + id.Hex()
+}
+
+func profileMediaURL(id bson.ObjectID) string {
+	return "/api/v1/media/public/" + id.Hex()
+}
+
+// OpenPublicProfile opens a profile-purpose image for unauthenticated img tags.
+func (s *Service) OpenPublicProfile(ctx context.Context, mediaID string) (*OpenResult, error) {
+	oid, err := parseObjectID(mediaID, "media_id")
+	if err != nil {
+		return nil, err
+	}
+	media, err := s.repo.FindByID(ctx, oid)
+	if err != nil {
+		return nil, err
+	}
+	if media == nil {
+		return nil, ErrNotFound
+	}
+	if media.Purpose != model.PurposeProfile || media.Category != model.CategoryImage {
+		return nil, ErrForbidden
+	}
+	body, err := s.store.Open(ctx, media.StoragePath)
+	if err != nil {
+		return nil, err
+	}
+	return &OpenResult{
+		Media:    media,
+		Body:     body,
+		MIMEType: media.MIMEType,
+		FileSize: media.FileSize,
+		Category: media.Category,
+		MediaID:  media.ID.Hex(),
+		Filename: media.StoredFilename,
+	}, nil
 }
 
 func parseObjectID(raw, field string) (bson.ObjectID, error) {

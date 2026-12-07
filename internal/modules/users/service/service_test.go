@@ -28,19 +28,6 @@ func TestNormalizeUsername(t *testing.T) {
 	}
 }
 
-func TestValidateCloudinaryURL(t *testing.T) {
-	t.Parallel()
-
-	if err := validateCloudinaryURL("https://res.cloudinary.com/demo/image/upload/sample.jpg"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if err := validateCloudinaryURL("https://example.com/photo.jpg"); err == nil {
-		t.Fatal("expected error for non-cloudinary host")
-	}
-	if err := validateCloudinaryURL("http://res.cloudinary.com/demo/image/upload/sample.jpg"); err == nil {
-		t.Fatal("expected error for non-https URL")
-	}
-}
 
 func TestNormalizePhoneInput(t *testing.T) {
 	t.Parallel()

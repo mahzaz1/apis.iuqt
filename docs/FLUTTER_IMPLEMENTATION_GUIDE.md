@@ -440,14 +440,26 @@ Identical private fields to `/auth/me`.
 ```http
 PATCH /api/v1/profile/me
 Authorization: Bearer <access>
+Content-Type: application/json
 
 {
   "username": "ahzaz",
   "display_name": "Ahzaz",
-  "profile_image": "https://res.cloudinary.com/demo/image/upload/sample.jpg",
   "gender": "male",
   "address": "Karachi, Pakistan"
 }
+```
+
+To upload a profile photo from the phone, send the **same endpoint** as `multipart/form-data` with text fields plus `file` (image). Do **not** send a Cloudinary/URL in `profile_image`.
+
+```http
+PATCH /api/v1/profile/me
+Authorization: Bearer <access>
+Content-Type: multipart/form-data
+
+username=ahzaz
+display_name=Ahzaz
+file=<image bytes>
 ```
 
 All fields optional **except** on first create: both `username` and `display_name` required.
@@ -459,7 +471,8 @@ All fields optional **except** on first create: both `username` and `display_nam
 | `username` | 3–30 chars, `[a-z0-9_]`, stored lowercase |
 | `display_name` | Required on first create |
 | `gender` | `male` \| `female` \| `non_binary` \| `prefer_not_to_say` \| `other` |
-| `profile_image` | HTTPS Cloudinary host only (`res.cloudinary.com` or `*.cloudinary.com`). Empty string clears |
+| Avatar | Multipart field `file` (image). Response `profile_image` = `/api/v1/media/public/{media_id}` |
+| `profile_image` | Empty string clears avatar. Non-empty URL is rejected |
 | `gender` / `address` empty string | Clears |
 
 **200:** `ProfileResponse`  

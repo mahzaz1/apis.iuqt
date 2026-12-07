@@ -207,7 +207,25 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"username\": \"ahzaz\",\n  \"display_name\": \"Ahzaz\",\n  \"profile_image\": \"https://res.cloudinary.com/demo/image/upload/sample.jpg\",\n  \"gender\": \"male\",\n  \"address\": \"Karachi, Pakistan\"\n}"
+              "raw": "{\n  \"username\": \"ahzaz\",\n  \"display_name\": \"Ahzaz\",\n  \"gender\": \"male\",\n  \"address\": \"Karachi, Pakistan\"\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/profile/me"
+          }
+        },
+        {
+          "name": "Update My Profile With Avatar",
+          "request": {
+            "method": "PATCH",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "username", "type": "text", "value": "ahzaz" },
+                { "key": "display_name", "type": "text", "value": "Ahzaz" },
+                { "key": "gender", "type": "text", "value": "male" },
+                { "key": "address", "type": "text", "value": "Karachi, Pakistan" },
+                { "key": "file", "type": "file", "src": [] }
+              ]
             },
             "url": "http://127.0.0.1:8080/api/v1/profile/me"
           }

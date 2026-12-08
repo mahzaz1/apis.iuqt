@@ -82,7 +82,7 @@ type ChatStore interface {
 	CountGroupUnreadInConversation(ctx context.Context, userID, conversationID bson.ObjectID) (int64, error)
 	CountUnreadTotal(ctx context.Context, receiverID bson.ObjectID) (int64, error)
 	CountGroupUnreadTotal(ctx context.Context, userID bson.ObjectID) (int64, error)
-	ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64) ([]model.Conversation, int64, error)
+	ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64, archivedOnly bool) ([]chatrepo.ListedConversation, int64, error)
 	FindLatestMessagesByConversationIDs(ctx context.Context, conversationIDs []bson.ObjectID) (map[string]*model.Message, error)
 	CountUnreadByConversations(ctx context.Context, receiverID bson.ObjectID, conversationIDs []bson.ObjectID) (map[string]int64, error)
 	CountGroupUnreadByConversations(ctx context.Context, userID bson.ObjectID, conversationIDs []bson.ObjectID) (map[string]int64, error)
@@ -90,6 +90,8 @@ type ChatStore interface {
 	ListMessagesByConversationAfter(ctx context.Context, conversationID bson.ObjectID, after *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
 	UserTouchedGroup(ctx context.Context, userID, conversationID bson.ObjectID) (bool, error)
 	EnsureSoftLeftGroupMember(ctx context.Context, conversationID, userID bson.ObjectID) (*model.Conversation, error)
+	SetConversationArchived(ctx context.Context, userID, conversationID bson.ObjectID, archived bool) error
+	SetConversationPinned(ctx context.Context, userID, conversationID bson.ObjectID, pinned bool) error
 }
 
 // Service holds chat business logic.
@@ -843,6 +845,22 @@ type ConversationListItem struct {
 	UnreadCount    int64               `json:"unread_count"`
 	// CanMessage is true when the viewer may send messages.
 	CanMessage bool `json:"can_message"`
+	// Archived is true when this viewer has archived the conversation.
+	Archived bool `json:"archived"`
+	// Pinned is true when this viewer pinned the conversation (main inbox sorts these first).
+	Pinned bool `json:"pinned"`
+}
+
+// ArchiveConversationResponse is returned after archive / unarchive.
+type ArchiveConversationResponse struct {
+	ConversationID string `json:"conversation_id"`
+	Archived       bool   `json:"archived"`
+}
+
+// PinConversationResponse is returned after pin / unpin.
+type PinConversationResponse struct {
+	ConversationID string `json:"conversation_id"`
+	Pinned         bool   `json:"pinned"`
 }
 
 // ConversationListResponse is a paginated conversation list.
@@ -853,41 +871,115 @@ type ConversationListResponse struct {
 	Total  int64                  `json:"total"`
 }
 
-// ListConversations returns the authenticated user's private and group conversations
-// with latest message preview and unread counts.
+// ListConversations returns the authenticated user's inbox (excludes archived).
 func (s *Service) ListConversations(ctx context.Context, userID bson.ObjectID, limitRaw, offsetRaw string) (*ConversationListResponse, error) {
+	return s.listConversationsFiltered(ctx, userID, limitRaw, offsetRaw, false)
+}
+
+// ListArchivedConversations returns conversations this user archived.
+func (s *Service) ListArchivedConversations(ctx context.Context, userID bson.ObjectID, limitRaw, offsetRaw string) (*ConversationListResponse, error) {
+	return s.listConversationsFiltered(ctx, userID, limitRaw, offsetRaw, true)
+}
+
+// ArchiveConversation marks a conversation archived for this user only.
+func (s *Service) ArchiveConversation(ctx context.Context, userID bson.ObjectID, conversationID string) (*ArchiveConversationResponse, error) {
+	return s.setConversationArchived(ctx, userID, conversationID, true)
+}
+
+// UnarchiveConversation restores a conversation to this user's main inbox.
+func (s *Service) UnarchiveConversation(ctx context.Context, userID bson.ObjectID, conversationID string) (*ArchiveConversationResponse, error) {
+	return s.setConversationArchived(ctx, userID, conversationID, false)
+}
+
+func (s *Service) setConversationArchived(ctx context.Context, userID bson.ObjectID, conversationID string, archived bool) (*ArchiveConversationResponse, error) {
+	oid, err := parseObjectID(conversationID, "conversation_id")
+	if err != nil {
+		return nil, err
+	}
+	conv, err := s.chat.FindConversationByID(ctx, oid)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.authorizeConversationAccess(ctx, conv, userID); err != nil {
+		return nil, err
+	}
+	if err := s.chat.SetConversationArchived(ctx, userID, oid, archived); err != nil {
+		return nil, err
+	}
+	return &ArchiveConversationResponse{
+		ConversationID: oid.Hex(),
+		Archived:       archived,
+	}, nil
+}
+
+// PinConversation pins a conversation for this user (shows at top of inbox).
+func (s *Service) PinConversation(ctx context.Context, userID bson.ObjectID, conversationID string) (*PinConversationResponse, error) {
+	return s.setConversationPinned(ctx, userID, conversationID, true)
+}
+
+// UnpinConversation removes the pin; chat returns to last-activity ordering.
+func (s *Service) UnpinConversation(ctx context.Context, userID bson.ObjectID, conversationID string) (*PinConversationResponse, error) {
+	return s.setConversationPinned(ctx, userID, conversationID, false)
+}
+
+func (s *Service) setConversationPinned(ctx context.Context, userID bson.ObjectID, conversationID string, pinned bool) (*PinConversationResponse, error) {
+	oid, err := parseObjectID(conversationID, "conversation_id")
+	if err != nil {
+		return nil, err
+	}
+	conv, err := s.chat.FindConversationByID(ctx, oid)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.authorizeConversationAccess(ctx, conv, userID); err != nil {
+		return nil, err
+	}
+	if err := s.chat.SetConversationPinned(ctx, userID, oid, pinned); err != nil {
+		return nil, err
+	}
+	return &PinConversationResponse{
+		ConversationID: oid.Hex(),
+		Pinned:         pinned,
+	}, nil
+}
+
+// listConversationsFiltered returns private and group conversations with
+// latest message preview and unread counts. archivedOnly selects archive inbox.
+func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.ObjectID, limitRaw, offsetRaw string, archivedOnly bool) (*ConversationListResponse, error) {
 	limit, offset, err := parsePagination(limitRaw, offsetRaw)
 	if err != nil {
 		return nil, err
 	}
 
-	conversations, total, err := s.chat.ListConversationsByUser(ctx, userID, limit, offset)
+	listed, total, err := s.chat.ListConversationsByUser(ctx, userID, limit, offset, archivedOnly)
 	if err != nil {
 		return nil, err
 	}
 
 	// Self-heal hard-removed former members so later leave/list stays consistent.
-	for i := range conversations {
-		if conversations[i].Type != model.ConversationTypeGroup {
+	for i := range listed {
+		conv := &listed[i].Conversation
+		if conv.Type != model.ConversationTypeGroup {
 			continue
 		}
-		if conversations[i].IsActiveMember(userID) || isParticipant(conversations[i].Participants, userID) {
+		if conv.IsActiveMember(userID) || isParticipant(conv.Participants, userID) {
 			continue
 		}
-		if _, ok := conversations[i].FindMember(userID); ok {
+		if _, ok := conv.FindMember(userID); ok {
 			continue
 		}
-		healed, healErr := s.chat.EnsureSoftLeftGroupMember(ctx, conversations[i].ID, userID)
+		healed, healErr := s.chat.EnsureSoftLeftGroupMember(ctx, conv.ID, userID)
 		if healErr == nil && healed != nil {
-			conversations[i] = *healed
+			listed[i].Conversation = *healed
 		}
 	}
 
-	conversationIDs := make([]bson.ObjectID, 0, len(conversations))
-	privateIDs := make([]bson.ObjectID, 0, len(conversations))
-	groupIDs := make([]bson.ObjectID, 0, len(conversations))
-	participantIDs := make([]bson.ObjectID, 0, len(conversations))
-	for _, conv := range conversations {
+	conversationIDs := make([]bson.ObjectID, 0, len(listed))
+	privateIDs := make([]bson.ObjectID, 0, len(listed))
+	groupIDs := make([]bson.ObjectID, 0, len(listed))
+	participantIDs := make([]bson.ObjectID, 0, len(listed))
+	for _, row := range listed {
+		conv := row.Conversation
 		conversationIDs = append(conversationIDs, conv.ID)
 		switch conv.Type {
 		case model.ConversationTypePrivate:
@@ -941,12 +1033,15 @@ func (s *Service) ListConversations(ctx context.Context, userID bson.ObjectID, l
 	}
 	onlineByUser := s.onlineByIDs(ctx, participantIDs)
 
-	items := make([]ConversationListItem, 0, len(conversations))
-	for _, conv := range conversations {
+	items := make([]ConversationListItem, 0, len(listed))
+	for _, row := range listed {
+		conv := row.Conversation
 		item := ConversationListItem{
 			ConversationID: conv.ID.Hex(),
 			Type:           conv.Type,
 			LastMessage:    toLastMessageSummary(latestByConversation[conv.ID.Hex()], usersByID),
+			Archived:       archivedOnly,
+			Pinned:         row.Pinned,
 		}
 		switch conv.Type {
 		case model.ConversationTypePrivate:

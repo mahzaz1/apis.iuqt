@@ -70,7 +70,12 @@ type setRoleBody struct {
 // RegisterRoutes mounts authenticated chat routes on the mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/chat/conversations", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListConversations)))
+	mux.Handle("GET /api/v1/chat/conversations/archived", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListArchivedConversations)))
 	mux.Handle("POST /api/v1/chat/conversations", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.CreateOrGetConversation)))
+	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/archive", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ArchiveConversation)))
+	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}/archive", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.UnarchiveConversation)))
+	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/pin", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.PinConversation)))
+	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}/pin", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.UnpinConversation)))
 	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/messages", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListMessages)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMessage)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/media", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMediaMessage)))
@@ -88,7 +93,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/chat/ws", h.ServeWS)
 }
 
-// ListConversations returns the authenticated user's private conversation list.
+// ListConversations returns the authenticated user's inbox (non-archived).
 func (h *Handler) ListConversations(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.UserIDFromContext(r.Context())
 	if !ok {
@@ -98,6 +103,83 @@ func (h *Handler) ListConversations(w http.ResponseWriter, r *http.Request) {
 
 	query := r.URL.Query()
 	result, err := h.service.ListConversations(r.Context(), userID, query.Get("limit"), query.Get("offset"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// ListArchivedConversations returns conversations this user archived.
+func (h *Handler) ListArchivedConversations(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	query := r.URL.Query()
+	result, err := h.service.ListArchivedConversations(r.Context(), userID, query.Get("limit"), query.Get("offset"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// ArchiveConversation hides a conversation from this user's main inbox.
+func (h *Handler) ArchiveConversation(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.ArchiveConversation(r.Context(), userID, r.PathValue("conversation_id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// UnarchiveConversation restores a conversation to this user's main inbox.
+func (h *Handler) UnarchiveConversation(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.UnarchiveConversation(r.Context(), userID, r.PathValue("conversation_id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// PinConversation pins a chat/group for this user (appears at top of inbox).
+func (h *Handler) PinConversation(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.PinConversation(r.Context(), userID, r.PathValue("conversation_id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// UnpinConversation removes the pin so last-activity ordering applies again.
+func (h *Handler) UnpinConversation(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.UnpinConversation(r.Context(), userID, r.PathValue("conversation_id"))
 	if err != nil {
 		writeServiceError(w, err)
 		return

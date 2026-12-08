@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	conversationsCollection   = "conversations"
-	messagesCollection        = "messages"
-	messageReceiptsCollection = "message_receipts"
+	conversationsCollection          = "conversations"
+	messagesCollection               = "messages"
+	messageReceiptsCollection        = "message_receipts"
+	conversationUserStatesCollection = "conversation_user_states"
 )
 
 var (
@@ -37,20 +38,22 @@ type FriendshipChecker interface {
 
 // Repository provides MongoDB access for conversation and message data.
 type Repository struct {
-	conversations   *mongo.Collection
-	messages        *mongo.Collection
-	messageReceipts *mongo.Collection
-	friends         FriendshipChecker
+	conversations          *mongo.Collection
+	messages               *mongo.Collection
+	messageReceipts        *mongo.Collection
+	conversationUserStates *mongo.Collection
+	friends                FriendshipChecker
 }
 
 // New creates a chat repository bound to the given database.
 // friends may be a *friendsrepo.Repository (or any FriendshipChecker).
 func New(db *mongo.Database, friends FriendshipChecker) *Repository {
 	return &Repository{
-		conversations:   db.Collection(conversationsCollection),
-		messages:        db.Collection(messagesCollection),
-		messageReceipts: db.Collection(messageReceiptsCollection),
-		friends:         friends,
+		conversations:          db.Collection(conversationsCollection),
+		messages:               db.Collection(messagesCollection),
+		messageReceipts:        db.Collection(messageReceiptsCollection),
+		conversationUserStates: db.Collection(conversationUserStatesCollection),
+		friends:                friends,
 	}
 }
 
@@ -214,6 +217,47 @@ func (r *Repository) EnsureIndexes(ctx context.Context) error {
 		return fmt.Errorf("ensure message receipts user status created index: %w", err)
 	}
 
+	_, err = r.conversationUserStates.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "user_id", Value: 1},
+			{Key: "conversation_id", Value: 1},
+		},
+		Options: options.Index().
+			SetUnique(true).
+			SetName("uniq_conversation_user_state"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure conversation user state unique index: %w", err)
+	}
+
+	_, err = r.conversationUserStates.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "user_id", Value: 1},
+			{Key: "archived", Value: 1},
+			{Key: "archived_at", Value: -1},
+		},
+		Options: options.Index().
+			SetName("idx_conversation_user_archived").
+			SetPartialFilterExpression(bson.M{"archived": true}),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure conversation user archived index: %w", err)
+	}
+
+	_, err = r.conversationUserStates.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "user_id", Value: 1},
+			{Key: "pinned", Value: 1},
+			{Key: "pinned_at", Value: -1},
+		},
+		Options: options.Index().
+			SetName("idx_conversation_user_pinned").
+			SetPartialFilterExpression(bson.M{"pinned": true}),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure conversation user pinned index: %w", err)
+	}
+
 	return nil
 }
 
@@ -314,18 +358,36 @@ func (r *Repository) FindConversationByID(ctx context.Context, id bson.ObjectID)
 	return &conv, nil
 }
 
+// ListedConversation is a conversation row for inbox APIs, with per-user pin state.
+type ListedConversation struct {
+	Conversation model.Conversation
+	Pinned       bool
+}
+
 // ListConversationsByUser returns private and group conversations for the user,
 // including groups the user left/was removed from (same visibility pattern as
-// unfriended private chats). Newest activity first.
+// unfriended private chats).
+//
+// When archivedOnly is false, conversations this user archived are excluded and
+// results are sorted: pinned first (newest pin first), then by last activity.
+// When archivedOnly is true, only archived conversations are returned (activity sort).
 //
 // Group visibility matches any of:
 //   - participants contains user (soft-leave keeps this)
 //   - members.user_id contains user (including left_at set)
 //   - user sent messages or has receipts in that group (repairs pre-soft-leave hard removes)
-func (r *Repository) ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64) ([]model.Conversation, int64, error) {
+func (r *Repository) ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64, archivedOnly bool) ([]ListedConversation, int64, error) {
 	touchedGroupIDs, err := r.findGroupIDsTouchedByUser(ctx, userID)
 	if err != nil {
 		return nil, 0, err
+	}
+
+	archivedIDs, err := r.ListArchivedConversationIDs(ctx, userID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if archivedOnly && len(archivedIDs) == 0 {
+		return []ListedConversation{}, 0, nil
 	}
 
 	filter := bson.M{
@@ -348,41 +410,86 @@ func (r *Repository) ListConversationsByUser(ctx context.Context, userID bson.Ob
 			},
 		},
 	}
+	if archivedOnly {
+		filter["_id"] = bson.M{"$in": archivedIDs}
+	} else if len(archivedIDs) > 0 {
+		filter["_id"] = bson.M{"$nin": archivedIDs}
+	}
 
 	total, err := r.conversations.CountDocuments(ctx, filter)
 	if err != nil {
 		return nil, 0, fmt.Errorf("count conversations: %w", err)
 	}
 
-	opts := options.Find().
-		SetSort(bson.D{
+	sortStage := bson.D{
+		{Key: "last_message_at", Value: -1},
+		{Key: "updated_at", Value: -1},
+		{Key: "created_at", Value: -1},
+		{Key: "_id", Value: -1},
+	}
+	if !archivedOnly {
+		sortStage = bson.D{
+			{Key: "pinned", Value: -1},
+			{Key: "pinned_at", Value: -1},
 			{Key: "last_message_at", Value: -1},
 			{Key: "updated_at", Value: -1},
 			{Key: "created_at", Value: -1},
 			{Key: "_id", Value: -1},
-		}).
-		SetLimit(limit).
-		SetSkip(offset)
+		}
+	}
 
-	cursor, err := r.conversations.Find(ctx, filter, opts)
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: filter}},
+		{{Key: "$lookup", Value: bson.M{
+			"from": conversationUserStatesCollection,
+			"let":  bson.M{"cid": "$_id"},
+			"pipeline": mongo.Pipeline{
+				{{Key: "$match", Value: bson.M{
+					"$expr": bson.M{"$and": bson.A{
+						bson.M{"$eq": bson.A{"$conversation_id", "$$cid"}},
+						bson.M{"$eq": bson.A{"$user_id", userID}},
+					}},
+				}}},
+				{{Key: "$project", Value: bson.M{"pinned": 1, "pinned_at": 1}}},
+			},
+			"as": "user_state",
+		}}},
+		{{Key: "$addFields", Value: bson.M{
+			"pinned": bson.M{"$ifNull": bson.A{
+				bson.M{"$arrayElemAt": bson.A{"$user_state.pinned", 0}},
+				false,
+			}},
+			"pinned_at": bson.M{"$arrayElemAt": bson.A{"$user_state.pinned_at", 0}},
+		}}},
+		{{Key: "$project", Value: bson.M{"user_state": 0}}},
+		{{Key: "$sort", Value: sortStage}},
+		{{Key: "$skip", Value: offset}},
+		{{Key: "$limit", Value: limit}},
+	}
+
+	cursor, err := r.conversations.Aggregate(ctx, pipeline)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list conversations: %w", err)
 	}
 	defer cursor.Close(ctx)
 
-	var items []model.Conversation
+	type row struct {
+		model.Conversation `bson:",inline"`
+		Pinned             bool `bson:"pinned"`
+	}
+	items := make([]ListedConversation, 0)
 	for cursor.Next(ctx) {
-		var conv model.Conversation
-		if err := cursor.Decode(&conv); err != nil {
+		var doc row
+		if err := cursor.Decode(&doc); err != nil {
 			return nil, 0, fmt.Errorf("decode conversation: %w", err)
 		}
-		items = append(items, conv)
+		items = append(items, ListedConversation{
+			Conversation: doc.Conversation,
+			Pinned:       doc.Pinned,
+		})
 	}
 	if err := cursor.Err(); err != nil {
 		return nil, 0, fmt.Errorf("iterate conversations: %w", err)
-	}
-	if items == nil {
-		items = []model.Conversation{}
 	}
 	return items, total, nil
 }
@@ -1235,6 +1342,82 @@ func (r *Repository) CountGroupUnreadInConversation(
 		return 0, fmt.Errorf("count group conversation unread: %w", err)
 	}
 	return total, nil
+}
+
+// ListArchivedConversationIDs returns conversation IDs this user has archived.
+func (r *Repository) ListArchivedConversationIDs(ctx context.Context, userID bson.ObjectID) ([]bson.ObjectID, error) {
+	cursor, err := r.conversationUserStates.Find(ctx, bson.M{
+		"user_id":  userID,
+		"archived": true,
+	}, options.Find().SetProjection(bson.M{"conversation_id": 1}))
+	if err != nil {
+		return nil, fmt.Errorf("list archived conversation ids: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	out := make([]bson.ObjectID, 0)
+	for cursor.Next(ctx) {
+		var row struct {
+			ConversationID bson.ObjectID `bson:"conversation_id"`
+		}
+		if err := cursor.Decode(&row); err != nil {
+			return nil, fmt.Errorf("decode archived conversation id: %w", err)
+		}
+		if !row.ConversationID.IsZero() {
+			out = append(out, row.ConversationID)
+		}
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate archived conversation ids: %w", err)
+	}
+	return out, nil
+}
+
+// SetConversationArchived upserts per-user archive state for a conversation.
+func (r *Repository) SetConversationArchived(ctx context.Context, userID, conversationID bson.ObjectID, archived bool) error {
+	return r.setConversationUserFlag(ctx, userID, conversationID, "archived", "archived_at", archived)
+}
+
+// SetConversationPinned upserts per-user pin state for a conversation.
+func (r *Repository) SetConversationPinned(ctx context.Context, userID, conversationID bson.ObjectID, pinned bool) error {
+	return r.setConversationUserFlag(ctx, userID, conversationID, "pinned", "pinned_at", pinned)
+}
+
+func (r *Repository) setConversationUserFlag(
+	ctx context.Context,
+	userID, conversationID bson.ObjectID,
+	flagKey, atKey string,
+	enabled bool,
+) error {
+	now := time.Now().UTC()
+	filter := bson.M{
+		"user_id":         userID,
+		"conversation_id": conversationID,
+	}
+	set := bson.M{
+		flagKey:      enabled,
+		"updated_at": now,
+	}
+	unset := bson.M{}
+	if enabled {
+		set[atKey] = now
+	} else {
+		unset[atKey] = ""
+	}
+	update := bson.M{
+		"$set": set,
+		"$setOnInsert": bson.M{
+			"created_at": now,
+		},
+	}
+	if len(unset) > 0 {
+		update["$unset"] = unset
+	}
+	_, err := r.conversationUserStates.UpdateOne(ctx, filter, update, options.UpdateOne().SetUpsert(true))
+	if err != nil {
+		return fmt.Errorf("set conversation %s: %w", flagKey, err)
+	}
+	return nil
 }
 
 // Ensure friendsrepo is referenced so callers can pass *friendsrepo.Repository

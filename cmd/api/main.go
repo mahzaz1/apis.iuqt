@@ -22,6 +22,7 @@ import (
 	chathandler "apis.iuqt/internal/modules/chat/handler"
 	chatrepo "apis.iuqt/internal/modules/chat/repository"
 	chatservice "apis.iuqt/internal/modules/chat/service"
+	countrieshandler "apis.iuqt/internal/modules/countries/handler"
 	deviceshandler "apis.iuqt/internal/modules/devices/handler"
 	devicesrepo "apis.iuqt/internal/modules/devices/repository"
 	devicesservice "apis.iuqt/internal/modules/devices/service"
@@ -218,8 +219,10 @@ func run() error {
 	devicesSvc := devicesservice.New(devicesRepo)
 	devicesHTTP := deviceshandler.New(devicesSvc, tokenManager)
 
+	countriesHTTP := countrieshandler.New()
+
 	mux := http.NewServeMux()
-	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP, chatHTTP, mediaHTTP, liveHTTP, devicesHTTP)
+	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP, chatHTTP, mediaHTTP, liveHTTP, devicesHTTP, countriesHTTP)
 
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,

@@ -130,8 +130,14 @@ func (f *fakeChatStore) CountUnreadTotal(ctx context.Context, receiverID bson.Ob
 func (f *fakeChatStore) CountGroupUnreadTotal(ctx context.Context, userID bson.ObjectID) (int64, error) {
 	return 0, nil
 }
-func (f *fakeChatStore) ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64) ([]model.Conversation, int64, error) {
+func (f *fakeChatStore) ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64, archivedOnly bool) ([]chatrepo.ListedConversation, int64, error) {
 	return nil, 0, errors.New("not implemented")
+}
+func (f *fakeChatStore) SetConversationArchived(ctx context.Context, userID, conversationID bson.ObjectID, archived bool) error {
+	return nil
+}
+func (f *fakeChatStore) SetConversationPinned(ctx context.Context, userID, conversationID bson.ObjectID, pinned bool) error {
+	return nil
 }
 func (f *fakeChatStore) FindLatestMessagesByConversationIDs(ctx context.Context, conversationIDs []bson.ObjectID) (map[string]*model.Message, error) {
 	return nil, errors.New("not implemented")

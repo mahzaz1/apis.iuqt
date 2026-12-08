@@ -21,6 +21,7 @@ Format for each API: **endpoint → payload → response → how it behaves**.
 
 1. [Conventions](#1-conventions)
 2. [Health](#2-health)
+2b. [Countries](#2b-countries)
 3. [Auth](#3-auth)
 4. [Profile & users](#4-profile--users)
 5. [Friends](#5-friends)
@@ -61,6 +62,31 @@ Format for each API: **endpoint → payload → response → how it behaves**.
 ```
 
 **How it behaves:** Confirms the HTTP process is up (behind Nginx in production).
+
+---
+
+## 2b. Countries
+
+### API 1b — List countries (phone dial codes)
+
+**Endpoint:** `GET /api/v1/countries`  
+**Auth:** none  
+**Payload:** none
+
+**Response — 200:** same JSON array as `data/countries.json`
+
+```json
+[
+  {
+    "country_name": "Pakistan",
+    "country_code": "PK",
+    "phone_code": "+92",
+    "flag": "https://flagcdn.com/pk.svg"
+  }
+]
+```
+
+**How it behaves:** Public catalog for login/register country pickers. Embedded in the API binary; returns the raw countries list (name, ISO code, phone dial code, flag URL).
 
 ---
 
@@ -698,6 +724,7 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 ### API 28 — List conversations
 
 **Endpoint:** `GET /api/v1/chat/conversations?limit=50&offset=0`  
+**Note:** Excludes conversations **you** archived. Peer archive state is independent.
 **Auth:** Bearer  
 **Payload:** none
 
@@ -731,7 +758,9 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
         "created_at": "..."
       },
       "unread_count": 2,
-      "can_message": true
+      "can_message": true,
+      "archived": false,
+      "pinned": true
     },
     {
       "conversation_id": "...",
@@ -744,7 +773,9 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
       "my_role": "member",
       "last_message": { "...": "..." },
       "unread_count": 0,
-      "can_message": true
+      "can_message": true,
+      "archived": false,
+      "pinned": false
     }
   ],
   "limit": 50,
@@ -753,7 +784,83 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 }
 ```
 
-**How it behaves:** Inbox for private + group chats. Presence on private `participant.online` / `last_seen_at`.
+**How it behaves:** Inbox for private + group chats (your archived threads are hidden). **Pinned chats appear first** (newest pin first), then unpinned by last activity. Presence on private `participant.online` / `last_seen_at`. Pin/archive are **per user**.
+
+---
+
+### API 28b — List archived conversations
+
+**Endpoint:** `GET /api/v1/chat/conversations/archived?limit=50&offset=0`  
+**Auth:** Bearer  
+**Payload:** none
+
+**Response — 200:** same shape as list conversations; items have `"archived": true`.
+
+**How it behaves:** Only conversations **you** archived. Peer still sees the chat in their normal inbox.
+
+---
+
+### API 28c — Archive conversation
+
+**Endpoint:** `POST /api/v1/chat/conversations/{conversation_id}/archive`  
+**Auth:** Bearer  
+**Payload:** none
+
+**Response — 200**
+
+```json
+{ "conversation_id": "...", "archived": true }
+```
+
+**How it behaves:** Hides the chat from **your** `GET /conversations` only. Must be a participant / former group member with access.
+
+---
+
+### API 28d — Unarchive conversation
+
+**Endpoint:** `DELETE /api/v1/chat/conversations/{conversation_id}/archive`  
+**Auth:** Bearer  
+**Payload:** none
+
+**Response — 200**
+
+```json
+{ "conversation_id": "...", "archived": false }
+```
+
+**How it behaves:** Restores the chat to **your** main inbox.
+
+---
+
+### API 28e — Pin conversation
+
+**Endpoint:** `POST /api/v1/chat/conversations/{conversation_id}/pin`  
+**Auth:** Bearer  
+**Payload:** none
+
+**Response — 200**
+
+```json
+{ "conversation_id": "...", "pinned": true }
+```
+
+**How it behaves:** Pins private or group chat for **you only**. Multiple pins allowed. Pinned rows sort to the top of `GET /conversations`. Peer inbox unchanged.
+
+---
+
+### API 28f — Unpin conversation
+
+**Endpoint:** `DELETE /api/v1/chat/conversations/{conversation_id}/pin`  
+**Auth:** Bearer  
+**Payload:** none
+
+**Response — 200**
+
+```json
+{ "conversation_id": "...", "pinned": false }
+```
+
+**How it behaves:** Removes your pin; chat sorts again by last message / activity with other unpinned chats.
 
 ---
 
@@ -1451,6 +1558,7 @@ Incoming mid-call extras: `status`, `mid_call_invite` — use **Join**, not Acce
 | # | Method | Path | Auth |
 |---|--------|------|------|
 | 1 | GET | `/` | No |
+| 1b | GET | `/api/v1/countries` | No |
 | 2 | POST | `/api/v1/auth/register` | No |
 | 3 | POST | `/api/v1/auth/register/verify` | No |
 | 4 | POST | `/api/v1/auth/login` | No |
@@ -1478,6 +1586,11 @@ Incoming mid-call extras: `status`, `mid_call_invite` — use **Join**, not Acce
 | 26 | GET | `/api/v1/media/{media_id}` | Bearer |
 | 27 | GET | `/api/v1/media/public/{media_id}` | Public |
 | 28 | GET | `/api/v1/chat/conversations` | Bearer |
+| 28b | GET | `/api/v1/chat/conversations/archived` | Bearer |
+| 28c | POST | `/api/v1/chat/conversations/{id}/archive` | Bearer |
+| 28d | DELETE | `/api/v1/chat/conversations/{id}/archive` | Bearer |
+| 28e | POST | `/api/v1/chat/conversations/{id}/pin` | Bearer |
+| 28f | DELETE | `/api/v1/chat/conversations/{id}/pin` | Bearer |
 | 29 | POST | `/api/v1/chat/conversations` | Bearer |
 | 30 | GET | `/api/v1/chat/conversations/{id}/messages` | Bearer |
 | 31 | POST | `/api/v1/chat/conversations/{id}/messages` | Bearer |

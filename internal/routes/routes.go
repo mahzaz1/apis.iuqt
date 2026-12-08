@@ -5,6 +5,7 @@ import (
 
 	authhandler "apis.iuqt/internal/modules/auth/handler"
 	chathandler "apis.iuqt/internal/modules/chat/handler"
+	countrieshandler "apis.iuqt/internal/modules/countries/handler"
 	deviceshandler "apis.iuqt/internal/modules/devices/handler"
 	friendshandler "apis.iuqt/internal/modules/friends/handler"
 	livehandler "apis.iuqt/internal/modules/live/handler"
@@ -23,6 +24,7 @@ func Register(
 	media *mediahandler.Handler,
 	live *livehandler.Handler,
 	devices *deviceshandler.Handler,
+	countries *countrieshandler.Handler,
 ) {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		utils.JSON(w, http.StatusOK, map[string]string{
@@ -30,6 +32,9 @@ func Register(
 		})
 	})
 
+	if countries != nil {
+		countries.RegisterRoutes(mux)
+	}
 	if auth != nil {
 		auth.RegisterRoutes(mux)
 	}

@@ -1,0 +1,680 @@
+[
+  {
+    "country_name": "Afghanistan",
+    "country_code": "AF",
+    "phone_code": "+93",
+    "flag": "https://flagcdn.com/af.svg"
+  },
+  {
+    "country_name": "Albania",
+    "country_code": "AL",
+    "phone_code": "+355",
+    "flag": "https://flagcdn.com/al.svg"
+  },
+  {
+    "country_name": "Angola",
+    "country_code": "AO",
+    "phone_code": "+244",
+    "flag": "https://flagcdn.com/ao.svg"
+  },
+  {
+    "country_name": "Armenia",
+    "country_code": "AM",
+    "phone_code": "+374",
+    "flag": "https://flagcdn.com/am.svg"
+  },
+  {
+    "country_name": "Azerbaijan",
+    "country_code": "AZ",
+    "phone_code": "+994",
+    "flag": "https://flagcdn.com/az.svg"
+  },
+  {
+    "country_name": "Bangladesh",
+    "country_code": "BD",
+    "phone_code": "+880",
+    "flag": "https://flagcdn.com/bd.svg"
+  },
+  {
+    "country_name": "Belarus",
+    "country_code": "BY",
+    "phone_code": "+375",
+    "flag": "https://flagcdn.com/by.svg"
+  },
+  {
+    "country_name": "Belgium",
+    "country_code": "BE",
+    "phone_code": "+32",
+    "flag": "https://flagcdn.com/be.svg"
+  },
+  {
+    "country_name": "Bhutan",
+    "country_code": "BT",
+    "phone_code": "+975",
+    "flag": "https://flagcdn.com/bt.svg"
+  },
+  {
+    "country_name": "Bolivia",
+    "country_code": "BO",
+    "phone_code": "+591",
+    "flag": "https://flagcdn.com/bo.svg"
+  },
+  {
+    "country_name": "Bosnia and Herzegovina",
+    "country_code": "BA",
+    "phone_code": "+387",
+    "flag": "https://flagcdn.com/ba.svg"
+  },
+  {
+    "country_name": "Botswana",
+    "country_code": "BW",
+    "phone_code": "+267",
+    "flag": "https://flagcdn.com/bw.svg"
+  },
+  {
+    "country_name": "Bulgaria",
+    "country_code": "BG",
+    "phone_code": "+359",
+    "flag": "https://flagcdn.com/bg.svg"
+  },
+  {
+    "country_name": "Burundi",
+    "country_code": "BI",
+    "phone_code": "+257",
+    "flag": "https://flagcdn.com/bi.svg"
+  },
+  {
+    "country_name": "Cambodia",
+    "country_code": "KH",
+    "phone_code": "+855",
+    "flag": "https://flagcdn.com/kh.svg"
+  },
+  {
+    "country_name": "Canada",
+    "country_code": "CA",
+    "phone_code": "+1",
+    "flag": "https://flagcdn.com/ca.svg"
+  },
+  {
+    "country_name": "Central African Republic",
+    "country_code": "CF",
+    "phone_code": "+236",
+    "flag": "https://flagcdn.com/cf.svg"
+  },
+  {
+    "country_name": "China",
+    "country_code": "CN",
+    "phone_code": "+86",
+    "flag": "https://flagcdn.com/cn.svg"
+  },
+  {
+    "country_name": "Croatia",
+    "country_code": "HR",
+    "phone_code": "+385",
+    "flag": "https://flagcdn.com/hr.svg"
+  },
+  {
+    "country_name": "Czechia",
+    "country_code": "CZ",
+    "phone_code": "+420",
+    "flag": "https://flagcdn.com/cz.svg"
+  },
+  {
+    "country_name": "Democratic Republic of the Congo",
+    "country_code": "CD",
+    "phone_code": "+243",
+    "flag": "https://flagcdn.com/cd.svg"
+  },
+  {
+    "country_name": "Denmark",
+    "country_code": "DK",
+    "phone_code": "+45",
+    "flag": "https://flagcdn.com/dk.svg"
+  },
+  {
+    "country_name": "Djibouti",
+    "country_code": "DJ",
+    "phone_code": "+253",
+    "flag": "https://flagcdn.com/dj.svg"
+  },
+  {
+    "country_name": "Eritrea",
+    "country_code": "ER",
+    "phone_code": "+291",
+    "flag": "https://flagcdn.com/er.svg"
+  },
+  {
+    "country_name": "Estonia",
+    "country_code": "EE",
+    "phone_code": "+372",
+    "flag": "https://flagcdn.com/ee.svg"
+  },
+  {
+    "country_name": "Eswatini",
+    "country_code": "SZ",
+    "phone_code": "+268",
+    "flag": "https://flagcdn.com/sz.svg"
+  },
+  {
+    "country_name": "Ethiopia",
+    "country_code": "ET",
+    "phone_code": "+251",
+    "flag": "https://flagcdn.com/et.svg"
+  },
+  {
+    "country_name": "Faroe Islands",
+    "country_code": "FO",
+    "phone_code": "+298",
+    "flag": "https://flagcdn.com/fo.svg"
+  },
+  {
+    "country_name": "Fiji",
+    "country_code": "FJ",
+    "phone_code": "+679",
+    "flag": "https://flagcdn.com/fj.svg"
+  },
+  {
+    "country_name": "Finland",
+    "country_code": "FI",
+    "phone_code": "+358",
+    "flag": "https://flagcdn.com/fi.svg"
+  },
+  {
+    "country_name": "France",
+    "country_code": "FR",
+    "phone_code": "+33",
+    "flag": "https://flagcdn.com/fr.svg"
+  },
+  {
+    "country_name": "French Polynesia",
+    "country_code": "PF",
+    "phone_code": "+689",
+    "flag": "https://flagcdn.com/pf.svg"
+  },
+  {
+    "country_name": "Georgia",
+    "country_code": "GE",
+    "phone_code": "+995",
+    "flag": "https://flagcdn.com/ge.svg"
+  },
+  {
+    "country_name": "Germany",
+    "country_code": "DE",
+    "phone_code": "+49",
+    "flag": "https://flagcdn.com/de.svg"
+  },
+  {
+    "country_name": "Ghana",
+    "country_code": "GH",
+    "phone_code": "+233",
+    "flag": "https://flagcdn.com/gh.svg"
+  },
+  {
+    "country_name": "Greece",
+    "country_code": "GR",
+    "phone_code": "+30",
+    "flag": "https://flagcdn.com/gr.svg"
+  },
+  {
+    "country_name": "Greenland",
+    "country_code": "GL",
+    "phone_code": "+299",
+    "flag": "https://flagcdn.com/gl.svg"
+  },
+  {
+    "country_name": "Guam",
+    "country_code": "GU",
+    "phone_code": "+1",
+    "flag": "https://flagcdn.com/gu.svg"
+  },
+  {
+    "country_name": "Haiti",
+    "country_code": "HT",
+    "phone_code": "+509",
+    "flag": "https://flagcdn.com/ht.svg"
+  },
+  {
+    "country_name": "Hungary",
+    "country_code": "HU",
+    "phone_code": "+36",
+    "flag": "https://flagcdn.com/hu.svg"
+  },
+  {
+    "country_name": "Iceland",
+    "country_code": "IS",
+    "phone_code": "+354",
+    "flag": "https://flagcdn.com/is.svg"
+  },
+  {
+    "country_name": "India",
+    "country_code": "IN",
+    "phone_code": "+91",
+    "flag": "https://flagcdn.com/in.svg"
+  },
+  {
+    "country_name": "Indonesia",
+    "country_code": "ID",
+    "phone_code": "+62",
+    "flag": "https://flagcdn.com/id.svg"
+  },
+  {
+    "country_name": "Iran",
+    "country_code": "IR",
+    "phone_code": "+98",
+    "flag": "https://flagcdn.com/ir.svg"
+  },
+  {
+    "country_name": "Iraq",
+    "country_code": "IQ",
+    "phone_code": "+964",
+    "flag": "https://flagcdn.com/iq.svg"
+  },
+  {
+    "country_name": "Ireland",
+    "country_code": "IE",
+    "phone_code": "+353",
+    "flag": "https://flagcdn.com/ie.svg"
+  },
+  {
+    "country_name": "Isle of Man",
+    "country_code": "IM",
+    "phone_code": "+44",
+    "flag": "https://flagcdn.com/im.svg"
+  },
+  {
+    "country_name": "Israel",
+    "country_code": "IL",
+    "phone_code": "+972",
+    "flag": "https://flagcdn.com/il.svg"
+  },
+  {
+    "country_name": "Italy",
+    "country_code": "IT",
+    "phone_code": "+39",
+    "flag": "https://flagcdn.com/it.svg"
+  },
+  {
+    "country_name": "Japan",
+    "country_code": "JP",
+    "phone_code": "+81",
+    "flag": "https://flagcdn.com/jp.svg"
+  },
+  {
+    "country_name": "Kazakhstan",
+    "country_code": "KZ",
+    "phone_code": "+7",
+    "flag": "https://flagcdn.com/kz.svg"
+  },
+  {
+    "country_name": "Kenya",
+    "country_code": "KE",
+    "phone_code": "+254",
+    "flag": "https://flagcdn.com/ke.svg"
+  },
+  {
+    "country_name": "Kyrgyzstan",
+    "country_code": "KG",
+    "phone_code": "+996",
+    "flag": "https://flagcdn.com/kg.svg"
+  },
+  {
+    "country_name": "Laos",
+    "country_code": "LA",
+    "phone_code": "+856",
+    "flag": "https://flagcdn.com/la.svg"
+  },
+  {
+    "country_name": "Latvia",
+    "country_code": "LV",
+    "phone_code": "+371",
+    "flag": "https://flagcdn.com/lv.svg"
+  },
+  {
+    "country_name": "Lesotho",
+    "country_code": "LS",
+    "phone_code": "+266",
+    "flag": "https://flagcdn.com/ls.svg"
+  },
+  {
+    "country_name": "Lithuania",
+    "country_code": "LT",
+    "phone_code": "+370",
+    "flag": "https://flagcdn.com/lt.svg"
+  },
+  {
+    "country_name": "Luxembourg",
+    "country_code": "LU",
+    "phone_code": "+352",
+    "flag": "https://flagcdn.com/lu.svg"
+  },
+  {
+    "country_name": "Madagascar",
+    "country_code": "MG",
+    "phone_code": "+261",
+    "flag": "https://flagcdn.com/mg.svg"
+  },
+  {
+    "country_name": "Malawi",
+    "country_code": "MW",
+    "phone_code": "+265",
+    "flag": "https://flagcdn.com/mw.svg"
+  },
+  {
+    "country_name": "Malaysia",
+    "country_code": "MY",
+    "phone_code": "+60",
+    "flag": "https://flagcdn.com/my.svg"
+  },
+  {
+    "country_name": "Maldives",
+    "country_code": "MV",
+    "phone_code": "+960",
+    "flag": "https://flagcdn.com/mv.svg"
+  },
+  {
+    "country_name": "Mali",
+    "country_code": "ML",
+    "phone_code": "+223",
+    "flag": "https://flagcdn.com/ml.svg"
+  },
+  {
+    "country_name": "Malta",
+    "country_code": "MT",
+    "phone_code": "+356",
+    "flag": "https://flagcdn.com/mt.svg"
+  },
+  {
+    "country_name": "Marshall Islands",
+    "country_code": "MH",
+    "phone_code": "+692",
+    "flag": "https://flagcdn.com/mh.svg"
+  },
+  {
+    "country_name": "Mongolia",
+    "country_code": "MN",
+    "phone_code": "+976",
+    "flag": "https://flagcdn.com/mn.svg"
+  },
+  {
+    "country_name": "Myanmar",
+    "country_code": "MM",
+    "phone_code": "+95",
+    "flag": "https://flagcdn.com/mm.svg"
+  },
+  {
+    "country_name": "Namibia",
+    "country_code": "NA",
+    "phone_code": "+264",
+    "flag": "https://flagcdn.com/na.svg"
+  },
+  {
+    "country_name": "Nauru",
+    "country_code": "NR",
+    "phone_code": "+674",
+    "flag": "https://flagcdn.com/nr.svg"
+  },
+  {
+    "country_name": "Nepal",
+    "country_code": "NP",
+    "phone_code": "+977",
+    "flag": "https://flagcdn.com/np.svg"
+  },
+  {
+    "country_name": "Netherlands",
+    "country_code": "NL",
+    "phone_code": "+31",
+    "flag": "https://flagcdn.com/nl.svg"
+  },
+  {
+    "country_name": "New Zealand",
+    "country_code": "NZ",
+    "phone_code": "+64",
+    "flag": "https://flagcdn.com/nz.svg"
+  },
+  {
+    "country_name": "Nigeria",
+    "country_code": "NG",
+    "phone_code": "+234",
+    "flag": "https://flagcdn.com/ng.svg"
+  },
+  {
+    "country_name": "North Macedonia",
+    "country_code": "MK",
+    "phone_code": "+389",
+    "flag": "https://flagcdn.com/mk.svg"
+  },
+  {
+    "country_name": "Norway",
+    "country_code": "NO",
+    "phone_code": "+47",
+    "flag": "https://flagcdn.com/no.svg"
+  },
+  {
+    "country_name": "Pakistan",
+    "country_code": "PK",
+    "phone_code": "+92",
+    "flag": "https://flagcdn.com/pk.svg"
+  },
+  {
+    "country_name": "Papua New Guinea",
+    "country_code": "PG",
+    "phone_code": "+675",
+    "flag": "https://flagcdn.com/pg.svg"
+  },
+  {
+    "country_name": "Paraguay",
+    "country_code": "PY",
+    "phone_code": "+595",
+    "flag": "https://flagcdn.com/py.svg"
+  },
+  {
+    "country_name": "Peru",
+    "country_code": "PE",
+    "phone_code": "+51",
+    "flag": "https://flagcdn.com/pe.svg"
+  },
+  {
+    "country_name": "Philippines",
+    "country_code": "PH",
+    "phone_code": "+63",
+    "flag": "https://flagcdn.com/ph.svg"
+  },
+  {
+    "country_name": "Poland",
+    "country_code": "PL",
+    "phone_code": "+48",
+    "flag": "https://flagcdn.com/pl.svg"
+  },
+  {
+    "country_name": "Portugal",
+    "country_code": "PT",
+    "phone_code": "+351",
+    "flag": "https://flagcdn.com/pt.svg"
+  },
+  {
+    "country_name": "Romania",
+    "country_code": "RO",
+    "phone_code": "+40",
+    "flag": "https://flagcdn.com/ro.svg"
+  },
+  {
+    "country_name": "Russia",
+    "country_code": "RU",
+    "phone_code": "+7",
+    "flag": "https://flagcdn.com/ru.svg"
+  },
+  {
+    "country_name": "Rwanda",
+    "country_code": "RW",
+    "phone_code": "+250",
+    "flag": "https://flagcdn.com/rw.svg"
+  },
+  {
+    "country_name": "Samoa",
+    "country_code": "WS",
+    "phone_code": "+685",
+    "flag": "https://flagcdn.com/ws.svg"
+  },
+  {
+    "country_name": "Saudi Arabia",
+    "country_code": "SA",
+    "phone_code": "+966",
+    "flag": "https://flagcdn.com/sa.svg"
+  },
+  {
+    "country_name": "Senegal",
+    "country_code": "SN",
+    "phone_code": "+221",
+    "flag": "https://flagcdn.com/sn.svg"
+  },
+  {
+    "country_name": "Serbia",
+    "country_code": "RS",
+    "phone_code": "+381",
+    "flag": "https://flagcdn.com/rs.svg"
+  },
+  {
+    "country_name": "Slovakia",
+    "country_code": "SK",
+    "phone_code": "+421",
+    "flag": "https://flagcdn.com/sk.svg"
+  },
+  {
+    "country_name": "Slovenia",
+    "country_code": "SI",
+    "phone_code": "+386",
+    "flag": "https://flagcdn.com/si.svg"
+  },
+  {
+    "country_name": "Somalia",
+    "country_code": "SO",
+    "phone_code": "+252",
+    "flag": "https://flagcdn.com/so.svg"
+  },
+  {
+    "country_name": "South Africa",
+    "country_code": "ZA",
+    "phone_code": "+27",
+    "flag": "https://flagcdn.com/za.svg"
+  },
+  {
+    "country_name": "South Korea",
+    "country_code": "KR",
+    "phone_code": "+82",
+    "flag": "https://flagcdn.com/kr.svg"
+  },
+  {
+    "country_name": "Spain",
+    "country_code": "ES",
+    "phone_code": "+34",
+    "flag": "https://flagcdn.com/es.svg"
+  },
+  {
+    "country_name": "Sri Lanka",
+    "country_code": "LK",
+    "phone_code": "+94",
+    "flag": "https://flagcdn.com/lk.svg"
+  },
+  {
+    "country_name": "Sweden",
+    "country_code": "SE",
+    "phone_code": "+46",
+    "flag": "https://flagcdn.com/se.svg"
+  },
+  {
+    "country_name": "Switzerland",
+    "country_code": "CH",
+    "phone_code": "+41",
+    "flag": "https://flagcdn.com/ch.svg"
+  },
+  {
+    "country_name": "Tajikistan",
+    "country_code": "TJ",
+    "phone_code": "+992",
+    "flag": "https://flagcdn.com/tj.svg"
+  },
+  {
+    "country_name": "Tanzania",
+    "country_code": "TZ",
+    "phone_code": "+255",
+    "flag": "https://flagcdn.com/tz.svg"
+  },
+  {
+    "country_name": "Thailand",
+    "country_code": "TH",
+    "phone_code": "+66",
+    "flag": "https://flagcdn.com/th.svg"
+  },
+  {
+    "country_name": "Tonga",
+    "country_code": "TO",
+    "phone_code": "+676",
+    "flag": "https://flagcdn.com/to.svg"
+  },
+  {
+    "country_name": "Turkey",
+    "country_code": "TR",
+    "phone_code": "+90",
+    "flag": "https://flagcdn.com/tr.svg"
+  },
+  {
+    "country_name": "Turkmenistan",
+    "country_code": "TM",
+    "phone_code": "+993",
+    "flag": "https://flagcdn.com/tm.svg"
+  },
+  {
+    "country_name": "Uganda",
+    "country_code": "UG",
+    "phone_code": "+256",
+    "flag": "https://flagcdn.com/ug.svg"
+  },
+  {
+    "country_name": "Ukraine",
+    "country_code": "UA",
+    "phone_code": "+380",
+    "flag": "https://flagcdn.com/ua.svg"
+  },
+  {
+    "country_name": "United Kingdom",
+    "country_code": "GB",
+    "phone_code": "+44",
+    "flag": "https://flagcdn.com/gb.svg"
+  },
+  {
+    "country_name": "United States",
+    "country_code": "US",
+    "phone_code": "+1",
+    "flag": "https://flagcdn.com/us.svg"
+  },
+  {
+    "country_name": "Uzbekistan",
+    "country_code": "UZ",
+    "phone_code": "+998",
+    "flag": "https://flagcdn.com/uz.svg"
+  },
+  {
+    "country_name": "Vanuatu",
+    "country_code": "VU",
+    "phone_code": "+678",
+    "flag": "https://flagcdn.com/vu.svg"
+  },
+  {
+    "country_name": "Vatican City",
+    "country_code": "VA",
+    "phone_code": "+379",
+    "flag": "https://flagcdn.com/va.svg"
+  },
+  {
+    "country_name": "Vietnam",
+    "country_code": "VN",
+    "phone_code": "+84",
+    "flag": "https://flagcdn.com/vn.svg"
+  },
+  {
+    "country_name": "Zimbabwe",
+    "country_code": "ZW",
+    "phone_code": "+263",
+    "flag": "https://flagcdn.com/zw.svg"
+  }
+]

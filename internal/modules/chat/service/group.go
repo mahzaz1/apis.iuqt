@@ -57,10 +57,15 @@ type LeaveGroupInput struct {
 
 // GroupMemberResponse is one member in group API responses.
 type GroupMemberResponse struct {
-	UserID   string     `json:"user_id"`
-	Role     string     `json:"role"`
-	JoinedAt time.Time  `json:"joined_at"`
-	LeftAt   *time.Time `json:"left_at,omitempty"`
+	UserID       string     `json:"user_id"`
+	Role         string     `json:"role"`
+	JoinedAt     time.Time  `json:"joined_at"`
+	LeftAt       *time.Time `json:"left_at,omitempty"`
+	Username     *string    `json:"username"`
+	DisplayName  *string    `json:"display_name"`
+	ProfileImage *string    `json:"profile_image"`
+	Online       bool       `json:"online"`
+	LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
 }
 
 // GroupResponse is the API representation of a group conversation.
@@ -163,7 +168,10 @@ func (s *Service) CreateGroup(ctx context.Context, in CreateGroupInput) (*GroupR
 	if err != nil {
 		return nil, err
 	}
-	resp := toGroupResponse(conv, in.CreatorID)
+	resp, err := s.buildGroupResponse(ctx, conv, in.CreatorID)
+	if err != nil {
+		return nil, err
+	}
 	resp.Created = true
 	return resp, nil
 }
@@ -178,7 +186,7 @@ func (s *Service) GetGroup(ctx context.Context, userID bson.ObjectID, conversati
 	if conv, err = s.authorizeConversationAccess(ctx, conv, userID); err != nil {
 		return nil, err
 	}
-	return toGroupResponse(conv, userID), nil
+	return s.buildGroupResponse(ctx, conv, userID)
 }
 
 // UpdateGroup updates group metadata (admin only).
@@ -231,7 +239,7 @@ func (s *Service) UpdateGroup(ctx context.Context, in UpdateGroupInput) (*GroupR
 		}
 		return nil, err
 	}
-	return toGroupResponse(updated, in.ActorID), nil
+	return s.buildGroupResponse(ctx, updated, in.ActorID)
 }
 
 // AddGroupMembers adds friends of the acting admin to the group.
@@ -343,7 +351,7 @@ func (s *Service) AddGroupMembers(ctx context.Context, in GroupMembersInput) (*G
 		}
 		return nil, err
 	}
-	return toGroupResponse(updated, in.ActorID), nil
+	return s.buildGroupResponse(ctx, updated, in.ActorID)
 }
 
 func canReopenGroup(conv *model.Conversation, actorID bson.ObjectID) bool {
@@ -411,7 +419,7 @@ func (s *Service) RemoveGroupMember(ctx context.Context, in GroupMemberActionInp
 		}
 		return nil, err
 	}
-	return toGroupResponse(updated, in.ActorID), nil
+	return s.buildGroupResponse(ctx, updated, in.ActorID)
 }
 
 // LeaveGroup soft-leaves the actor from the group.
@@ -433,7 +441,7 @@ func (s *Service) LeaveGroup(ctx context.Context, in LeaveGroupInput) (*GroupRes
 			}
 			healed, healErr := s.chat.EnsureSoftLeftGroupMember(ctx, conv.ID, in.ActorID)
 			if healErr == nil && healed != nil {
-				return toGroupResponse(healed, in.ActorID), nil
+				return s.buildGroupResponse(ctx, healed, in.ActorID)
 			}
 			return nil, ErrForbidden
 		}
@@ -441,10 +449,10 @@ func (s *Service) LeaveGroup(ctx context.Context, in LeaveGroupInput) (*GroupRes
 
 	// Already left / removed: return current state (can_message=false) instead of 403.
 	if !conv.IsActiveMember(in.ActorID) {
-		return toGroupResponse(conv, in.ActorID), nil
+		return s.buildGroupResponse(ctx, conv, in.ActorID)
 	}
 	if !conv.IsActive() {
-		return toGroupResponse(conv, in.ActorID), nil
+		return s.buildGroupResponse(ctx, conv, in.ActorID)
 	}
 
 	now := time.Now().UTC()
@@ -482,7 +490,7 @@ func (s *Service) LeaveGroup(ctx context.Context, in LeaveGroupInput) (*GroupRes
 		}
 		return nil, err
 	}
-	return toGroupResponse(updated, in.ActorID), nil
+	return s.buildGroupResponse(ctx, updated, in.ActorID)
 }
 
 // SetGroupMemberRole promotes or demotes a member (admin only).
@@ -531,7 +539,7 @@ func (s *Service) SetGroupMemberRole(ctx context.Context, in GroupMemberActionIn
 		}
 		return nil, err
 	}
-	return toGroupResponse(updated, in.ActorID), nil
+	return s.buildGroupResponse(ctx, updated, in.ActorID)
 }
 
 // ListGroupRecipientIDs returns active group members excluding the sender.
@@ -637,6 +645,42 @@ func markMemberLeft(members []model.GroupMember, userID bson.ObjectID, leftAt ti
 		}
 	}
 	return out
+}
+
+// buildGroupResponse builds a group payload and attaches member profile fields.
+func (s *Service) buildGroupResponse(ctx context.Context, conv *model.Conversation, viewerID bson.ObjectID) (*GroupResponse, error) {
+	resp := toGroupResponse(conv, viewerID)
+	if resp == nil {
+		return nil, nil
+	}
+	if s == nil || s.users == nil || conv == nil || len(conv.Members) == 0 {
+		return resp, nil
+	}
+
+	ids := make([]bson.ObjectID, 0, len(conv.Members))
+	for _, m := range conv.Members {
+		ids = append(ids, m.UserID)
+	}
+	usersByID, err := s.usersByID(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	onlineByUser := s.onlineByIDs(ctx, ids)
+
+	for i := range resp.Members {
+		uid := resp.Members[i].UserID
+		user := usersByID[uid]
+		if user != nil {
+			resp.Members[i].Username = optionalString(user.Username)
+			resp.Members[i].DisplayName = optionalString(user.DisplayName)
+			resp.Members[i].ProfileImage = optionalString(user.ProfileImage)
+			if !onlineByUser[uid] {
+				resp.Members[i].LastSeenAt = user.LastSeenAt
+			}
+		}
+		resp.Members[i].Online = onlineByUser[uid]
+	}
+	return resp, nil
 }
 
 func toGroupResponse(conv *model.Conversation, viewerID bson.ObjectID) *GroupResponse {

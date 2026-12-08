@@ -1051,7 +1051,16 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
   "image_url": null,
   "created_by": "...",
   "members": [
-    { "user_id": "...", "role": "admin", "joined_at": "..." }
+    {
+      "user_id": "...",
+      "role": "admin",
+      "joined_at": "...",
+      "username": "alice",
+      "display_name": "Alice",
+      "profile_image": "/media/...",
+      "online": true,
+      "last_seen_at": null
+    }
   ],
   "participants": ["..."],
   "my_role": "admin",
@@ -1063,7 +1072,7 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 }
 ```
 
-**How it behaves:** Creator is **admin**. Members should be friends. Emits group WS events to members.
+**How it behaves:** Creator is **admin**. Members should be friends. Emits group WS events to members. Each `members[]` entry includes profile fields (`username`, `display_name`, `profile_image`, `online`, and `last_seen_at` when offline).
 
 ---
 
@@ -1073,9 +1082,9 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 **Auth:** Bearer  
 **Payload:** none
 
-**Response — 200:** `GroupResponse`
+**Response — 200:** `GroupResponse` (same shape as create; `members[]` includes `username`, `display_name`, `profile_image`, `online`, `last_seen_at`)
 
-**How it behaves:** Active members can view group details + member list/roles.
+**How it behaves:** Active members can view group details + member list/roles with enriched user profile fields.
 
 ---
 

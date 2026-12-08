@@ -1084,7 +1084,7 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 
 **Response — 200:** `GroupResponse` (same shape as create; `members[]` includes `username`, `display_name`, `profile_image`, `online`, `last_seen_at`)
 
-**How it behaves:** Active members can view group details + member list/roles with enriched user profile fields.
+**How it behaves:** Active groups are viewable by **any authenticated user** (open join preview; `can_message` is false until you join). Inactive groups still require prior membership. Member list includes enriched profile fields.
 
 ---
 
@@ -1123,7 +1123,19 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 
 **Response — 200:** `GroupResponse`
 
-**How it behaves:** Admin adds friends as members. Emits `group.member_added`.
+**How it behaves:** Admin adds **any existing users** (not friends-only). Self-add is rejected — use **Join**. Emits `group.member_added`.
+
+---
+
+### API 38b — Join group (open)
+
+**Endpoint:** `POST /api/v1/chat/groups/{conversation_id}/join`  
+**Auth:** Bearer  
+**Payload:** none
+
+**Response — 200:** `GroupResponse`
+
+**How it behaves:** Any authenticated user can join an **active** group by ID (no invite / friends required). Soft-left users are restored. Already a member → idempotent success. Inactive groups return forbidden. Emits `group.member_added`.
 
 ---
 
@@ -1610,6 +1622,7 @@ Incoming mid-call extras: `status`, `mid_call_invite` — use **Join**, not Acce
 | 36 | GET | `/api/v1/chat/groups/{id}` | Bearer |
 | 37 | PATCH | `/api/v1/chat/groups/{id}` | Bearer |
 | 38 | POST | `/api/v1/chat/groups/{id}/members` | Bearer |
+| 38b | POST | `/api/v1/chat/groups/{id}/join` | Bearer |
 | 39 | DELETE | `/api/v1/chat/groups/{id}/members/{user_id}` | Bearer |
 | 40 | POST | `/api/v1/chat/groups/{id}/leave` | Bearer |
 | 41 | POST | `/api/v1/chat/groups/{id}/members/{user_id}/role` | Bearer |

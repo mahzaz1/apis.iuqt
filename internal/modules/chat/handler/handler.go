@@ -86,6 +86,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/chat/groups/{conversation_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetGroup)))
 	mux.Handle("PATCH /api/v1/chat/groups/{conversation_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.UpdateGroup)))
 	mux.Handle("POST /api/v1/chat/groups/{conversation_id}/members", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.AddGroupMembers)))
+	mux.Handle("POST /api/v1/chat/groups/{conversation_id}/join", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.JoinGroup)))
 	mux.Handle("DELETE /api/v1/chat/groups/{conversation_id}/members/{user_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.RemoveGroupMember)))
 	mux.Handle("POST /api/v1/chat/groups/{conversation_id}/leave", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.LeaveGroup)))
 	mux.Handle("POST /api/v1/chat/groups/{conversation_id}/members/{user_id}/role", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SetGroupMemberRole)))
@@ -431,6 +432,26 @@ func (h *Handler) AddGroupMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.notifyGroupEvent(appws.EventGroupMemberAdded, result, nil)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// JoinGroup lets any authenticated user join an active group.
+func (h *Handler) JoinGroup(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.JoinGroup(
+		r.Context(),
+		actorID,
+		r.PathValue("conversation_id"),
+	)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyGroupEvent(appws.EventGroupMemberAdded, result, []string{actorID.Hex()})
 	utils.JSON(w, http.StatusOK, result)
 }
 

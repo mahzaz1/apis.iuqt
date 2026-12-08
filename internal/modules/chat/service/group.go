@@ -176,15 +176,18 @@ func (s *Service) CreateGroup(ctx context.Context, in CreateGroupInput) (*GroupR
 	return resp, nil
 }
 
-// GetGroup returns group details for a current or former member.
-// Former members still see the group (like unfriended private chats) with can_message=false.
+// GetGroup returns group details.
+// Active groups are publicly viewable to any authenticated user (open join).
+// Inactive groups still require prior membership / access.
 func (s *Service) GetGroup(ctx context.Context, userID bson.ObjectID, conversationID string) (*GroupResponse, error) {
 	conv, err := s.loadGroupConversation(ctx, conversationID)
 	if err != nil {
 		return nil, err
 	}
-	if conv, err = s.authorizeConversationAccess(ctx, conv, userID); err != nil {
-		return nil, err
+	if !conv.IsActive() {
+		if conv, err = s.authorizeConversationAccess(ctx, conv, userID); err != nil {
+			return nil, err
+		}
 	}
 	return s.buildGroupResponse(ctx, conv, userID)
 }
@@ -242,10 +245,11 @@ func (s *Service) UpdateGroup(ctx context.Context, in UpdateGroupInput) (*GroupR
 	return s.buildGroupResponse(ctx, updated, in.ActorID)
 }
 
-// AddGroupMembers adds friends of the acting admin to the group.
+// AddGroupMembers adds any existing users to the group (admin only; no friends gate).
 // Users who previously left can be re-added (clears left_at).
 // If the group is inactive (everyone left), the creator or a former admin may
 // reopen it by adding members; the actor is restored as an active admin.
+// Prefer JoinGroup for self-join — this rejects adding yourself.
 func (s *Service) AddGroupMembers(ctx context.Context, in GroupMembersInput) (*GroupResponse, error) {
 	conv, err := s.loadGroupConversation(ctx, in.ConversationID)
 	if err != nil {
@@ -290,7 +294,7 @@ func (s *Service) AddGroupMembers(ctx context.Context, in GroupMembersInput) (*G
 
 	for _, memberID := range memberIDs {
 		if memberID == in.ActorID {
-			return nil, fmt.Errorf("%w: cannot add yourself", ErrInvalidInput)
+			return nil, fmt.Errorf("%w: cannot add yourself; use join", ErrInvalidInput)
 		}
 		alreadyActive := false
 		for _, m := range members {
@@ -302,19 +306,14 @@ func (s *Service) AddGroupMembers(ctx context.Context, in GroupMembersInput) (*G
 		if alreadyActive {
 			return nil, fmt.Errorf("%w: user is already a member", ErrInvalidInput)
 		}
-		user, err := s.users.FindByID(ctx, memberID)
-		if err != nil {
-			return nil, err
-		}
-		if user == nil {
-			return nil, ErrUserNotFound
-		}
-		friends, err := s.chat.AreFriends(ctx, in.ActorID, memberID)
-		if err != nil {
-			return nil, err
-		}
-		if !friends {
-			return nil, ErrNotFriends
+		if s.users != nil {
+			user, err := s.users.FindByID(ctx, memberID)
+			if err != nil {
+				return nil, err
+			}
+			if user == nil {
+				return nil, ErrUserNotFound
+			}
 		}
 
 		rejoined := false
@@ -352,6 +351,67 @@ func (s *Service) AddGroupMembers(ctx context.Context, in GroupMembersInput) (*G
 		return nil, err
 	}
 	return s.buildGroupResponse(ctx, updated, in.ActorID)
+}
+
+// JoinGroup lets any authenticated user join an active group by ID (open join).
+// Soft-left members are restored. Already-active members get an idempotent success.
+func (s *Service) JoinGroup(ctx context.Context, actorID bson.ObjectID, conversationID string) (*GroupResponse, error) {
+	conv, err := s.loadGroupConversation(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if !conv.IsActive() {
+		return nil, fmt.Errorf("%w: group is inactive", ErrForbidden)
+	}
+	if conv.IsActiveMember(actorID) {
+		return s.buildGroupResponse(ctx, conv, actorID)
+	}
+
+	participants := append([]bson.ObjectID{}, conv.Participants...)
+	members := append([]model.GroupMember{}, conv.Members...)
+	now := time.Now().UTC()
+
+	activeCount := 0
+	for _, m := range members {
+		if m.IsActive() {
+			activeCount++
+		}
+	}
+
+	rejoined := false
+	for i := range members {
+		if members[i].UserID == actorID {
+			members[i].Role = model.GroupRoleMember
+			members[i].JoinedAt = now
+			members[i].LeftAt = nil
+			rejoined = true
+			break
+		}
+	}
+	if !rejoined {
+		if !isParticipant(participants, actorID) {
+			participants = append(participants, actorID)
+		}
+		members = append(members, model.GroupMember{
+			UserID:   actorID,
+			Role:     model.GroupRoleMember,
+			JoinedAt: now,
+		})
+	}
+	activeCount++
+
+	if activeCount > model.MaxGroupMembers {
+		return nil, fmt.Errorf("%w: group may have at most %d members", ErrInvalidInput, model.MaxGroupMembers)
+	}
+
+	updated, err := s.chat.ReplaceGroupMembership(ctx, conv.ID, participants, members, true)
+	if err != nil {
+		if errorsIsConversationNotFound(err) {
+			return nil, ErrConversationNotFound
+		}
+		return nil, err
+	}
+	return s.buildGroupResponse(ctx, updated, actorID)
 }
 
 func canReopenGroup(conv *model.Conversation, actorID bson.ObjectID) bool {

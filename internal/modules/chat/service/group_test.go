@@ -186,6 +186,152 @@ func TestLeaveGroupPromotesEarliestMember(t *testing.T) {
 	}
 }
 
+func TestJoinGroupOpenToAnyUser(t *testing.T) {
+	t.Parallel()
+
+	admin := bson.NewObjectID()
+	joiner := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	active := true
+	now := time.Now().UTC()
+	store := &fakeChatStore{
+		conv: &model.Conversation{
+			ID:           conversationID,
+			Type:         model.ConversationTypeGroup,
+			Name:         "Open",
+			CreatedBy:    admin,
+			Participants: []bson.ObjectID{admin},
+			Members: []model.GroupMember{
+				{UserID: admin, Role: model.GroupRoleAdmin, JoinedAt: now},
+			},
+			Active: &active,
+		},
+	}
+	svc := newServiceWithDeps(store, nil)
+	got, err := svc.JoinGroup(t.Context(), joiner, conversationID.Hex())
+	if err != nil {
+		t.Fatalf("JoinGroup: %v", err)
+	}
+	if !got.CanMessage || got.MyRole != model.GroupRoleMember {
+		t.Fatalf("expected joiner as active member, got can_message=%v role=%q", got.CanMessage, got.MyRole)
+	}
+	found := false
+	for _, m := range got.Members {
+		if m.UserID == joiner.Hex() && m.LeftAt == nil {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("expected joiner in members")
+	}
+
+	// Idempotent when already a member.
+	again, err := svc.JoinGroup(t.Context(), joiner, conversationID.Hex())
+	if err != nil {
+		t.Fatalf("JoinGroup idempotent: %v", err)
+	}
+	if !again.CanMessage {
+		t.Fatal("expected still can_message after re-join")
+	}
+}
+
+func TestJoinGroupRestoresSoftLeftMember(t *testing.T) {
+	t.Parallel()
+
+	admin := bson.NewObjectID()
+	leaver := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	active := true
+	leftAt := time.Now().UTC()
+	store := &fakeChatStore{
+		conv: &model.Conversation{
+			ID:           conversationID,
+			Type:         model.ConversationTypeGroup,
+			Name:         "Open",
+			CreatedBy:    admin,
+			Participants: []bson.ObjectID{admin, leaver},
+			Members: []model.GroupMember{
+				{UserID: admin, Role: model.GroupRoleAdmin, JoinedAt: leftAt.Add(-time.Hour)},
+				{UserID: leaver, Role: model.GroupRoleMember, JoinedAt: leftAt.Add(-time.Hour), LeftAt: &leftAt},
+			},
+			Active: &active,
+		},
+	}
+	svc := newServiceWithDeps(store, nil)
+	got, err := svc.JoinGroup(t.Context(), leaver, conversationID.Hex())
+	if err != nil {
+		t.Fatalf("JoinGroup restore: %v", err)
+	}
+	if !got.CanMessage {
+		t.Fatal("expected can_message after rejoin")
+	}
+	for _, m := range got.Members {
+		if m.UserID == leaver.Hex() && m.LeftAt != nil {
+			t.Fatal("expected left_at cleared")
+		}
+	}
+}
+
+func TestJoinGroupRejectsInactiveGroup(t *testing.T) {
+	t.Parallel()
+
+	admin := bson.NewObjectID()
+	joiner := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	inactive := false
+	store := &fakeChatStore{
+		conv: &model.Conversation{
+			ID:           conversationID,
+			Type:         model.ConversationTypeGroup,
+			Name:         "Dead",
+			CreatedBy:    admin,
+			Participants: []bson.ObjectID{admin},
+			Members: []model.GroupMember{
+				{UserID: admin, Role: model.GroupRoleAdmin, JoinedAt: time.Now().UTC(), LeftAt: &time.Time{}},
+			},
+			Active: &inactive,
+		},
+	}
+	svc := newServiceWithDeps(store, nil)
+	_, err := svc.JoinGroup(t.Context(), joiner, conversationID.Hex())
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected forbidden for inactive group, got %v", err)
+	}
+}
+
+func TestGetGroupAllowsAnyAuthUserForActiveGroup(t *testing.T) {
+	t.Parallel()
+
+	admin := bson.NewObjectID()
+	outsider := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	active := true
+	store := &fakeChatStore{
+		conv: &model.Conversation{
+			ID:           conversationID,
+			Type:         model.ConversationTypeGroup,
+			Name:         "Public",
+			CreatedBy:    admin,
+			Participants: []bson.ObjectID{admin},
+			Members: []model.GroupMember{
+				{UserID: admin, Role: model.GroupRoleAdmin, JoinedAt: time.Now().UTC()},
+			},
+			Active: &active,
+		},
+	}
+	svc := newServiceWithDeps(store, nil)
+	got, err := svc.GetGroup(t.Context(), outsider, conversationID.Hex())
+	if err != nil {
+		t.Fatalf("GetGroup for outsider: %v", err)
+	}
+	if got.Name != "Public" {
+		t.Fatalf("unexpected name %q", got.Name)
+	}
+	if got.CanMessage {
+		t.Fatal("outsider should not can_message before join")
+	}
+}
+
 func TestLeaveGroupIdempotentWhenAlreadyLeft(t *testing.T) {
 	t.Parallel()
 

@@ -544,6 +544,79 @@ func TestLeaveWithOnlyTwoJoinedEndsCall(t *testing.T) {
 	}
 }
 
+// Selecting invitee_ids must ring only that subset — not every active group member.
+func TestStartGroupCallInviteeSubset(t *testing.T) {
+	t.Parallel()
+	host, a, b, c := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	convID := bson.NewObjectID()
+	active := true
+	groups := fakeGroups{byID: map[string]*chatmodel.Conversation{
+		convID.Hex(): {
+			ID: convID, Type: chatmodel.ConversationTypeGroup, Active: &active,
+			Members: []chatmodel.GroupMember{
+				{UserID: host, Role: chatmodel.GroupRoleAdmin},
+				{UserID: a, Role: chatmodel.GroupRoleMember},
+				{UserID: b, Role: chatmodel.GroupRoleMember},
+				{UserID: c, Role: chatmodel.GroupRoleMember},
+			},
+		},
+	}}
+	users := fakeUsers{byID: map[string]*authmodel.User{
+		host.Hex(): {ID: host, HomeCountry: "PK"},
+		a.Hex():    {ID: a, HomeCountry: "PK"},
+		b.Hex():    {ID: b, HomeCountry: "PK"},
+		c.Hex():    {ID: c, HomeCountry: "PK"},
+	}}
+	svc := New(newMemStore(), users, fakeFriends{}, groups, &fakeMedia{}, Options{RingTimeout: time.Minute})
+
+	started, err := svc.StartGroupCall(context.Background(), StartGroupInput{
+		ActorID: host, ConversationID: convID.Hex(), MediaMode: "video",
+		InviteeIDs: []string{a.Hex(), c.Hex()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(started.Call.Participants) != 3 {
+		t.Fatalf("expected host+2 invitees, got %d participants", len(started.Call.Participants))
+	}
+	statusOf := map[string]string{}
+	for _, p := range started.Call.Participants {
+		statusOf[p.UserID] = p.Status
+	}
+	if statusOf[host.Hex()] != model.ParticipantStatusJoined {
+		t.Fatalf("host status=%s", statusOf[host.Hex()])
+	}
+	if statusOf[a.Hex()] != model.ParticipantStatusRinging {
+		t.Fatalf("a status=%s", statusOf[a.Hex()])
+	}
+	if statusOf[c.Hex()] != model.ParticipantStatusRinging {
+		t.Fatalf("c status=%s", statusOf[c.Hex()])
+	}
+	if _, ok := statusOf[b.Hex()]; ok {
+		t.Fatal("b was not selected and must not be on the call")
+	}
+
+	// Non-invitee cannot join.
+	if _, err := svc.JoinCall(context.Background(), b, started.Call.ID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected forbidden for non-invitee, got %v", err)
+	}
+
+	// Omitted invitee_ids still rings everyone else (after ending the subset call).
+	if _, err := svc.EndCall(context.Background(), host, started.Call.ID); err != nil {
+		t.Fatal(err)
+	}
+	all, err := svc.StartGroupCall(context.Background(), StartGroupInput{
+		ActorID: host, ConversationID: convID.Hex(), MediaMode: "voice",
+		ClientRequestID: "broadcast-all",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Call.Participants) != 4 {
+		t.Fatalf("broadcast should include host+3 members, got %d", len(all.Call.Participants))
+	}
+}
+
 func TestGetActiveIncludesTokenWhenJoined(t *testing.T) {
 	t.Parallel()
 	caller, callee := bson.NewObjectID(), bson.NewObjectID()

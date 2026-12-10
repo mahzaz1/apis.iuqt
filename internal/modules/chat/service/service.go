@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	authmodel "apis.iuqt/internal/modules/auth/model"
@@ -25,7 +26,15 @@ const (
 	maxConversationsLimit     = int64(100)
 	defaultMessagesLimit      = int64(20)
 	maxMessagesLimit          = int64(100)
+	defaultSearchLimit        = int64(20)
+	maxSearchLimit            = int64(100)
+	minSearchQueryLength      = 1
+	maxSearchQueryLength      = 100
+	defaultAroundBefore       = int64(40)
+	defaultAroundAfter        = int64(20)
+	maxAroundSide             = int64(100)
 	maxReadMessageIDs         = 100
+	maxDeleteMessageIDs       = 100
 	messageCursorSeparator    = "|"
 	// maxAudioDurationSeconds caps optional voice-note duration metadata.
 	maxAudioDurationSeconds = 600
@@ -78,16 +87,22 @@ type ChatStore interface {
 	FindReceiptsByMessageIDsForUser(ctx context.Context, userID bson.ObjectID, messageIDs []bson.ObjectID) (map[string]model.MessageReceipt, error)
 	MarkMessagesRead(ctx context.Context, conversationID, receiverID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error)
 	MarkGroupReceiptsRead(ctx context.Context, conversationID, readerID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error)
+	MarkMessagesDeletedForUser(ctx context.Context, conversationID, userID bson.ObjectID, messageIDs []bson.ObjectID, deletedAt time.Time) error
+	MarkAllMessagesDeletedForUser(ctx context.Context, conversationID, userID bson.ObjectID, deletedAt time.Time) error
+	HideConversationForUser(ctx context.Context, conversationID, userID bson.ObjectID) error
+	ClearConversationHiddenForUsers(ctx context.Context, conversationID bson.ObjectID, userIDs []bson.ObjectID) error
 	CountUnreadInConversation(ctx context.Context, receiverID, conversationID bson.ObjectID) (int64, error)
 	CountGroupUnreadInConversation(ctx context.Context, userID, conversationID bson.ObjectID) (int64, error)
 	CountUnreadTotal(ctx context.Context, receiverID bson.ObjectID) (int64, error)
 	CountGroupUnreadTotal(ctx context.Context, userID bson.ObjectID) (int64, error)
 	ListConversationsByUser(ctx context.Context, userID bson.ObjectID, limit, offset int64, archivedOnly bool) ([]chatrepo.ListedConversation, int64, error)
-	FindLatestMessagesByConversationIDs(ctx context.Context, conversationIDs []bson.ObjectID) (map[string]*model.Message, error)
+	FindLatestMessagesByConversationIDs(ctx context.Context, conversationIDs []bson.ObjectID, viewerID bson.ObjectID) (map[string]*model.Message, error)
 	CountUnreadByConversations(ctx context.Context, receiverID bson.ObjectID, conversationIDs []bson.ObjectID) (map[string]int64, error)
 	CountGroupUnreadByConversations(ctx context.Context, userID bson.ObjectID, conversationIDs []bson.ObjectID) (map[string]int64, error)
 	FriendIDsAmong(ctx context.Context, userID bson.ObjectID, otherIDs []bson.ObjectID) (map[string]bool, error)
-	ListMessagesByConversationAfter(ctx context.Context, conversationID bson.ObjectID, after *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
+	ListMessagesByConversationAfter(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, after *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
+	ListMessagesByConversationBefore(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, before *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
+	SearchMessagesInConversation(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, query string, before *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
 	UserTouchedGroup(ctx context.Context, userID, conversationID bson.ObjectID) (bool, error)
 	EnsureSoftLeftGroupMember(ctx context.Context, conversationID, userID bson.ObjectID) (*model.Conversation, error)
 	SetConversationArchived(ctx context.Context, userID, conversationID bson.ObjectID, archived bool) error
@@ -165,14 +180,20 @@ func (s *Service) GetOrCreatePrivateConversation(ctx context.Context, in GetOrCr
 		return nil, err
 	}
 
+	// Opening/starting the chat again un-hides it for the caller.
+	if err := s.chat.ClearConversationHiddenForUsers(ctx, conv.ID, []bson.ObjectID{in.SenderID}); err != nil {
+		return nil, err
+	}
+
 	return toConversationResponse(conv, created), nil
 }
 
 // SendTextInput is the authenticated send-text-message command.
 type SendTextInput struct {
-	SenderID       bson.ObjectID
-	ConversationID string
-	Content        string
+	SenderID         bson.ObjectID
+	ConversationID   string
+	Content          string
+	ReplyToMessageID string
 }
 
 // MessageSender is the public profile of a message author (history + live payloads).
@@ -183,21 +204,35 @@ type MessageSender struct {
 	ProfileImage *string `json:"profile_image"`
 }
 
+// MessageReplyPreview is the WhatsApp-style quote shown on a reply message.
+type MessageReplyPreview struct {
+	MessageID   string         `json:"message_id"`
+	SenderID    string         `json:"sender_id"`
+	Sender      *MessageSender `json:"sender,omitempty"`
+	MessageType string         `json:"message_type"`
+	Content     string         `json:"content"`
+	MediaID     *string        `json:"media_id,omitempty"`
+	URL         *string        `json:"url,omitempty"`
+	Deleted     bool           `json:"deleted"`
+}
+
 // MessageResponse is the API representation of a chat message.
 type MessageResponse struct {
-	ID              string         `json:"id"`
-	ConversationID  string         `json:"conversation_id"`
-	SenderID        string         `json:"sender_id"`
-	Sender          *MessageSender `json:"sender,omitempty"`
-	ReceiverID      string         `json:"receiver_id,omitempty"`
-	MessageType     string         `json:"message_type"`
-	Content         string         `json:"content"`
-	MediaID         *string        `json:"media_id,omitempty"`
-	URL             *string        `json:"url,omitempty"`
-	DurationSeconds *int           `json:"duration_seconds,omitempty"`
-	Status          string         `json:"status"`
-	CreatedAt       time.Time      `json:"created_at"`
-	UpdatedAt       time.Time      `json:"updated_at"`
+	ID               string               `json:"id"`
+	ConversationID   string               `json:"conversation_id"`
+	SenderID         string               `json:"sender_id"`
+	Sender           *MessageSender       `json:"sender,omitempty"`
+	ReceiverID       string               `json:"receiver_id,omitempty"`
+	MessageType      string               `json:"message_type"`
+	Content          string               `json:"content"`
+	MediaID          *string              `json:"media_id,omitempty"`
+	URL              *string              `json:"url,omitempty"`
+	DurationSeconds  *int                 `json:"duration_seconds,omitempty"`
+	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
+	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
+	Status           string               `json:"status"`
+	CreatedAt        time.Time            `json:"created_at"`
+	UpdatedAt        time.Time            `json:"updated_at"`
 }
 
 // SendTextMessage saves a text message in a private or group conversation.
@@ -224,15 +259,21 @@ func (s *Service) SendTextMessage(ctx context.Context, in SendTextInput) (*Messa
 		return nil, err
 	}
 
+	replyToID, err := s.resolveReplyToMessageID(ctx, conversationID, in.SenderID, in.ReplyToMessageID)
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC()
 	msg := &model.Message{
-		ConversationID: conversationID,
-		SenderID:       in.SenderID,
-		MessageType:    model.MessageTypeText,
-		Content:        content,
-		Status:         model.MessageStatusSent,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ConversationID:   conversationID,
+		SenderID:         in.SenderID,
+		MessageType:      model.MessageTypeText,
+		Content:          content,
+		ReplyToMessageID: replyToID,
+		Status:           model.MessageStatusSent,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 
 	saved, err := s.persistMessage(ctx, conv, msg)
@@ -244,11 +285,12 @@ func (s *Service) SendTextMessage(ctx context.Context, in SendTextInput) (*Messa
 
 // SendMediaInput is the authenticated send-media-message command (image, video, or audio).
 type SendMediaInput struct {
-	SenderID        bson.ObjectID
-	ConversationID  string
-	MediaID         string
-	Type            string
-	DurationSeconds *int
+	SenderID         bson.ObjectID
+	ConversationID   string
+	MediaID          string
+	Type             string
+	DurationSeconds  *int
+	ReplyToMessageID string
 }
 
 // SendImageInput is the authenticated send-image-message command.
@@ -333,18 +375,24 @@ func (s *Service) SendMediaMessage(ctx context.Context, in SendMediaInput) (*Mes
 		return nil, err
 	}
 
+	replyToID, err := s.resolveReplyToMessageID(ctx, conversationID, in.SenderID, in.ReplyToMessageID)
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC()
 	mediaRef := media.ID
 	msg := &model.Message{
-		ConversationID:  conversationID,
-		SenderID:        in.SenderID,
-		MessageType:     msgType,
-		Content:         "",
-		MediaID:         &mediaRef,
-		DurationSeconds: duration,
-		Status:          model.MessageStatusSent,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		ConversationID:   conversationID,
+		SenderID:         in.SenderID,
+		MessageType:      msgType,
+		Content:          "",
+		MediaID:          &mediaRef,
+		DurationSeconds:  duration,
+		ReplyToMessageID: replyToID,
+		Status:           model.MessageStatusSent,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 
 	saved, err := s.persistMessage(ctx, conv, msg)
@@ -394,6 +442,10 @@ func (s *Service) persistMessage(ctx context.Context, conv *model.Conversation, 
 		if errors.Is(err, chatrepo.ErrConversationNotFound) {
 			return nil, ErrConversationNotFound
 		}
+		return nil, err
+	}
+	// New activity un-hides the chat for anyone who deleted it for themselves.
+	if err := s.chat.ClearConversationHiddenForUsers(ctx, conv.ID, conv.Participants); err != nil {
 		return nil, err
 	}
 	return saved, nil
@@ -487,21 +539,23 @@ type TotalUnreadResponse struct {
 // MessageNewPayload is message.new WebSocket data with conversation unread count.
 // Cursor lets reconnecting clients advance their per-conversation sync watermark.
 type MessageNewPayload struct {
-	ID              string         `json:"id"`
-	ConversationID  string         `json:"conversation_id"`
-	SenderID        string         `json:"sender_id"`
-	Sender          *MessageSender `json:"sender,omitempty"`
-	ReceiverID      string         `json:"receiver_id,omitempty"`
-	MessageType     string         `json:"message_type"`
-	Content         string         `json:"content"`
-	MediaID         *string        `json:"media_id,omitempty"`
-	URL             *string        `json:"url,omitempty"`
-	DurationSeconds *int           `json:"duration_seconds,omitempty"`
-	Status          string         `json:"status"`
-	CreatedAt       time.Time      `json:"created_at"`
-	UpdatedAt       time.Time      `json:"updated_at"`
-	UnreadCount     int64          `json:"unread_count"`
-	Cursor          string         `json:"cursor"`
+	ID               string               `json:"id"`
+	ConversationID   string               `json:"conversation_id"`
+	SenderID         string               `json:"sender_id"`
+	Sender           *MessageSender       `json:"sender,omitempty"`
+	ReceiverID       string               `json:"receiver_id,omitempty"`
+	MessageType      string               `json:"message_type"`
+	Content          string               `json:"content"`
+	MediaID          *string              `json:"media_id,omitempty"`
+	URL              *string              `json:"url,omitempty"`
+	DurationSeconds  *int                 `json:"duration_seconds,omitempty"`
+	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
+	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
+	Status           string               `json:"status"`
+	CreatedAt        time.Time            `json:"created_at"`
+	UpdatedAt        time.Time            `json:"updated_at"`
+	UnreadCount      int64                `json:"unread_count"`
+	Cursor           string               `json:"cursor"`
 }
 
 // MarkReadInput is the authenticated mark-messages-read command.
@@ -509,6 +563,125 @@ type MarkReadInput struct {
 	ReaderID       bson.ObjectID
 	ConversationID string
 	MessageIDs     []string
+}
+
+// DeleteMessagesInput is the authenticated delete-for-me command (single or batch).
+type DeleteMessagesInput struct {
+	UserID         bson.ObjectID
+	ConversationID string
+	MessageIDs     []string
+}
+
+// DeleteMessagesResult is returned after messages are hidden for the caller only.
+type DeleteMessagesResult struct {
+	ConversationID string    `json:"conversation_id"`
+	MessageIDs     []string  `json:"message_ids"`
+	DeletedAt      time.Time `json:"deleted_at"`
+	UserID         string    `json:"user_id"`
+}
+
+// DeleteMessagesForMe hides messages for the authenticated user only.
+// Other participants keep seeing the messages until they delete them themselves.
+// Idempotent: already-deleted IDs for this user still succeed.
+func (s *Service) DeleteMessagesForMe(ctx context.Context, in DeleteMessagesInput) (*DeleteMessagesResult, error) {
+	conversationID, err := parseObjectID(in.ConversationID, "conversation_id")
+	if err != nil {
+		return nil, err
+	}
+	if len(in.MessageIDs) == 0 {
+		return nil, fmt.Errorf("%w: message_ids is required", ErrInvalidInput)
+	}
+	if len(in.MessageIDs) > maxDeleteMessageIDs {
+		return nil, fmt.Errorf("%w: message_ids must contain at most %d items", ErrInvalidInput, maxDeleteMessageIDs)
+	}
+
+	messageIDs, err := parseUniqueObjectIDs(in.MessageIDs, "message_ids")
+	if err != nil {
+		return nil, err
+	}
+
+	conv, err := s.chat.FindConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv, err = s.authorizeConversationAccess(ctx, conv, in.UserID); err != nil {
+		return nil, err
+	}
+
+	messages, err := s.chat.FindMessagesByIDs(ctx, messageIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(messages) != len(messageIDs) {
+		return nil, ErrMessageNotFound
+	}
+	if err := validateMessagesForDelete(conversationID, messages); err != nil {
+		return nil, err
+	}
+
+	deletedAt := time.Now().UTC()
+	if err := s.chat.MarkMessagesDeletedForUser(ctx, conversationID, in.UserID, messageIDs, deletedAt); err != nil {
+		return nil, err
+	}
+
+	ids := make([]string, 0, len(messageIDs))
+	for _, id := range messageIDs {
+		ids = append(ids, id.Hex())
+	}
+	return &DeleteMessagesResult{
+		ConversationID: conversationID.Hex(),
+		MessageIDs:     ids,
+		DeletedAt:      deletedAt,
+		UserID:         in.UserID.Hex(),
+	}, nil
+}
+
+func validateMessagesForDelete(conversationID bson.ObjectID, messages []model.Message) error {
+	for _, msg := range messages {
+		if msg.ConversationID != conversationID {
+			return fmt.Errorf("%w: message does not belong to this conversation", ErrInvalidInput)
+		}
+	}
+	return nil
+}
+
+// DeleteConversationResult is returned after a chat is hidden for the caller only.
+type DeleteConversationResult struct {
+	ConversationID string    `json:"conversation_id"`
+	DeletedAt      time.Time `json:"deleted_at"`
+	UserID         string    `json:"user_id"`
+}
+
+// DeleteConversationForMe hides a private or group chat for the authenticated user only.
+// Existing messages are also hidden for that user. Other participants are unaffected.
+// A later new message clears the hide so the chat can reappear in their inbox.
+func (s *Service) DeleteConversationForMe(ctx context.Context, userID bson.ObjectID, conversationIDRaw string) (*DeleteConversationResult, error) {
+	conversationID, err := parseObjectID(conversationIDRaw, "conversation_id")
+	if err != nil {
+		return nil, err
+	}
+
+	conv, err := s.chat.FindConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv, err = s.authorizeConversationAccess(ctx, conv, userID); err != nil {
+		return nil, err
+	}
+
+	deletedAt := time.Now().UTC()
+	if err := s.chat.MarkAllMessagesDeletedForUser(ctx, conversationID, userID, deletedAt); err != nil {
+		return nil, err
+	}
+	if err := s.chat.HideConversationForUser(ctx, conversationID, userID); err != nil {
+		return nil, err
+	}
+
+	return &DeleteConversationResult{
+		ConversationID: conversationID.Hex(),
+		DeletedAt:      deletedAt,
+		UserID:         userID.Hex(),
+	}, nil
 }
 
 // MarkMessageDelivered upgrades a private message from sent to delivered when WS delivery succeeds.
@@ -610,9 +783,9 @@ func (s *Service) MarkMessagesRead(ctx context.Context, in MarkReadInput) (*Read
 
 	readAt := time.Now().UTC()
 	var (
-		updatedIDs []bson.ObjectID
-		senderID   bson.ObjectID
-		senderIDs  []string
+		updatedIDs  []bson.ObjectID
+		senderID    bson.ObjectID
+		senderIDs   []string
 		unreadCount int64
 	)
 
@@ -727,21 +900,23 @@ func (s *Service) BuildMessageNewPayload(ctx context.Context, msg *MessageRespon
 		return nil, fmt.Errorf("%w: message id is invalid", ErrInvalidInput)
 	}
 	return &MessageNewPayload{
-		ID:              msg.ID,
-		ConversationID:  msg.ConversationID,
-		SenderID:        msg.SenderID,
-		Sender:          msg.Sender,
-		ReceiverID:      msg.ReceiverID,
-		MessageType:     msg.MessageType,
-		Content:         msg.Content,
-		MediaID:         msg.MediaID,
-		URL:             msg.URL,
-		DurationSeconds: msg.DurationSeconds,
-		Status:          msg.Status,
-		CreatedAt:       msg.CreatedAt,
-		UpdatedAt:       msg.UpdatedAt,
-		UnreadCount:     unreadCount,
-		Cursor:          encodeMessageCursor(msg.CreatedAt, messageOID),
+		ID:               msg.ID,
+		ConversationID:   msg.ConversationID,
+		SenderID:         msg.SenderID,
+		Sender:           msg.Sender,
+		ReceiverID:       msg.ReceiverID,
+		MessageType:      msg.MessageType,
+		Content:          msg.Content,
+		MediaID:          msg.MediaID,
+		URL:              msg.URL,
+		DurationSeconds:  msg.DurationSeconds,
+		ReplyToMessageID: msg.ReplyToMessageID,
+		ReplyTo:          msg.ReplyTo,
+		Status:           msg.Status,
+		CreatedAt:        msg.CreatedAt,
+		UpdatedAt:        msg.UpdatedAt,
+		UnreadCount:      unreadCount,
+		Cursor:           encodeMessageCursor(msg.CreatedAt, messageOID),
 	}, nil
 }
 
@@ -820,14 +995,19 @@ type PublicParticipant struct {
 
 // LastMessageSummary is the latest message preview for a conversation list item.
 type LastMessageSummary struct {
-	MessageID       string         `json:"message_id"`
-	Content         string         `json:"content"`
-	MessageType     string         `json:"message_type"`
-	MediaID         *string        `json:"media_id,omitempty"`
-	DurationSeconds *int           `json:"duration_seconds,omitempty"`
-	SenderID        string         `json:"sender_id"`
-	Sender          *MessageSender `json:"sender,omitempty"`
-	CreatedAt       time.Time      `json:"created_at"`
+	MessageID        string               `json:"message_id"`
+	Content          string               `json:"content"`
+	MessageType      string               `json:"message_type"`
+	MediaID          *string              `json:"media_id,omitempty"`
+	DurationSeconds  *int                 `json:"duration_seconds,omitempty"`
+	SenderID         string               `json:"sender_id"`
+	Sender           *MessageSender       `json:"sender,omitempty"`
+	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
+	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
+	// Status is delivery state for private messages (sent/delivered/read).
+	// Group messages keep the stored message status (usually sent).
+	Status    string    `json:"status,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // ConversationListItem is one conversation in the authenticated user's inbox list.
@@ -992,7 +1172,7 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 		}
 	}
 
-	latestByConversation, err := s.chat.FindLatestMessagesByConversationIDs(ctx, conversationIDs)
+	latestByConversation, err := s.chat.FindLatestMessagesByConversationIDs(ctx, conversationIDs, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -1071,6 +1251,10 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 		items = append(items, item)
 	}
 
+	if err := s.attachLastMessageReplies(ctx, items); err != nil {
+		return nil, err
+	}
+
 	return &ConversationListResponse{
 		Items:  items,
 		Limit:  limit,
@@ -1080,6 +1264,9 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 }
 
 func (s *Service) usersByID(ctx context.Context, ids []bson.ObjectID) (map[string]*authmodel.User, error) {
+	if s == nil || s.users == nil || len(ids) == 0 {
+		return map[string]*authmodel.User{}, nil
+	}
 	users, err := s.users.FindByIDs(ctx, ids)
 	if err != nil {
 		return nil, err
@@ -1119,14 +1306,20 @@ func toLastMessageSummary(msg *model.Message, usersByID ...map[string]*authmodel
 	if msg == nil {
 		return nil
 	}
+	status := msg.Status
+	if status == "" {
+		status = model.MessageStatusSent
+	}
 	summary := &LastMessageSummary{
-		MessageID:       msg.ID.Hex(),
-		Content:         msg.Content,
-		MessageType:     msg.MessageType,
-		MediaID:         mediaIDString(msg.MediaID),
-		DurationSeconds: cloneIntPtr(msg.DurationSeconds),
-		SenderID:        msg.SenderID.Hex(),
-		CreatedAt:       msg.CreatedAt,
+		MessageID:        msg.ID.Hex(),
+		Content:          msg.Content,
+		MessageType:      msg.MessageType,
+		MediaID:          mediaIDString(msg.MediaID),
+		DurationSeconds:  cloneIntPtr(msg.DurationSeconds),
+		SenderID:         msg.SenderID.Hex(),
+		ReplyToMessageID: mediaIDString(msg.ReplyToMessageID),
+		Status:           status,
+		CreatedAt:        msg.CreatedAt,
 	}
 	var user *authmodel.User
 	if len(usersByID) > 0 && usersByID[0] != nil {
@@ -1140,19 +1333,21 @@ func toLastMessageSummary(msg *model.Message, usersByID ...map[string]*authmodel
 // Cursor is an opaque resume token for this message: pass it as ?cursor= to
 // fetch messages strictly after it (offline sync / reconnection catch-up).
 type HistoryMessageItem struct {
-	MessageID       string         `json:"message_id"`
-	ConversationID  string         `json:"conversation_id"`
-	SenderID        string         `json:"sender_id"`
-	Sender          *MessageSender `json:"sender,omitempty"`
-	ReceiverID      string         `json:"receiver_id,omitempty"`
-	MessageType     string         `json:"message_type"`
-	Content         string         `json:"content"`
-	MediaID         *string        `json:"media_id,omitempty"`
-	URL             *string        `json:"url,omitempty"`
-	DurationSeconds *int           `json:"duration_seconds,omitempty"`
-	Status          string         `json:"status"`
-	CreatedAt       time.Time      `json:"created_at"`
-	Cursor          string         `json:"cursor"`
+	MessageID        string               `json:"message_id"`
+	ConversationID   string               `json:"conversation_id"`
+	SenderID         string               `json:"sender_id"`
+	Sender           *MessageSender       `json:"sender,omitempty"`
+	ReceiverID       string               `json:"receiver_id,omitempty"`
+	MessageType      string               `json:"message_type"`
+	Content          string               `json:"content"`
+	MediaID          *string              `json:"media_id,omitempty"`
+	URL              *string              `json:"url,omitempty"`
+	DurationSeconds  *int                 `json:"duration_seconds,omitempty"`
+	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
+	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
+	Status           string               `json:"status"`
+	CreatedAt        time.Time            `json:"created_at"`
+	Cursor           string               `json:"cursor"`
 }
 
 // MessageHistoryResponse is a cursor-paginated message history page.
@@ -1161,11 +1356,28 @@ type MessageHistoryResponse struct {
 	Limit      int64                `json:"limit"`
 	NextCursor *string              `json:"next_cursor"`
 	HasMore    bool                 `json:"has_more"`
+	// Direction is "after" (default / sync) or "before" (older page from a live/jump window).
+	Direction string `json:"direction,omitempty"`
 	// CanMessage is true when the viewer may send messages in this conversation.
 	CanMessage bool `json:"can_message"`
 	// Online / LastSeenAt describe the other participant (WhatsApp-style).
 	Online     bool       `json:"online"`
 	LastSeenAt *time.Time `json:"last_seen_at"`
+}
+
+// MessageAroundResponse is a tight window of messages around a search/jump target.
+type MessageAroundResponse struct {
+	Items           []HistoryMessageItem `json:"items"`
+	TargetMessageID string               `json:"target_message_id"`
+	Before          int64                `json:"before"`
+	After           int64                `json:"after"`
+	HasMoreBefore   bool                 `json:"has_more_before"`
+	HasMoreAfter    bool                 `json:"has_more_after"`
+	BeforeCursor    *string              `json:"before_cursor"`
+	AfterCursor     *string              `json:"after_cursor"`
+	CanMessage      bool                 `json:"can_message"`
+	Online          bool                 `json:"online"`
+	LastSeenAt      *time.Time           `json:"last_seen_at"`
 }
 
 // ListMessageHistoryInput is the authenticated message-history query.
@@ -1174,9 +1386,25 @@ type ListMessageHistoryInput struct {
 	ConversationID string
 	LimitRaw       string
 	CursorRaw      string
+	// DirectionRaw is "before" | "after" | "latest". Empty defaults to after (sync-compatible).
+	DirectionRaw string
+}
+
+// ListMessagesAroundInput jumps to a message without scanning the full history.
+type ListMessagesAroundInput struct {
+	UserID         bson.ObjectID
+	ConversationID string
+	MessageID      string
+	BeforeRaw      string
+	AfterRaw       string
 }
 
 // ListMessageHistory returns chronological messages for a conversation the user belongs to.
+//
+// Directions:
+//   - after (default): messages at/after cursor ascending — offline sync / catch-up
+//   - before: older page than cursor (or latest page when cursor empty)
+//   - latest: alias for before with empty cursor (chat UI initial load)
 func (s *Service) ListMessageHistory(ctx context.Context, in ListMessageHistoryInput) (*MessageHistoryResponse, error) {
 	conversationID, err := parseObjectID(in.ConversationID, "conversation_id")
 	if err != nil {
@@ -1188,9 +1416,21 @@ func (s *Service) ListMessageHistory(ctx context.Context, in ListMessageHistoryI
 		return nil, err
 	}
 
-	after, err := decodeMessageCursor(in.CursorRaw)
+	direction, err := normalizeHistoryDirection(in.DirectionRaw)
 	if err != nil {
 		return nil, err
+	}
+
+	cursor, err := decodeMessageCursor(in.CursorRaw)
+	if err != nil {
+		return nil, err
+	}
+	if direction == "after" && in.CursorRaw == "" {
+		// Keep legacy sync semantics: empty cursor + after = from the beginning.
+	}
+	if direction == "latest" {
+		direction = "before"
+		cursor = nil
 	}
 
 	conv, err := s.chat.FindConversationByID(ctx, conversationID)
@@ -1201,64 +1441,320 @@ func (s *Service) ListMessageHistory(ctx context.Context, in ListMessageHistoryI
 		return nil, err
 	}
 
-	canMessage := false
-	online := false
-	var lastSeenAt *time.Time
-	switch conv.Type {
-	case model.ConversationTypePrivate:
-		if otherID, ok := otherParticipant(conv.Participants, in.UserID); ok {
-			friends, err := s.chat.AreFriends(ctx, in.UserID, otherID)
-			if err != nil {
-				return nil, err
-			}
-			canMessage = friends
-			online = s.onlineByIDs(ctx, []bson.ObjectID{otherID})[otherID.Hex()]
-			if !online {
-				if other, err := s.users.FindByID(ctx, otherID); err != nil {
-					return nil, err
-				} else if other != nil {
-					lastSeenAt = other.LastSeenAt
-				}
-			}
-		}
-	case model.ConversationTypeGroup:
-		canMessage = conv.IsActive() && conv.IsActiveMember(in.UserID)
-	}
-
-	rows, err := s.chat.ListMessagesByConversationAfter(ctx, conversationID, after, limit+1)
+	meta, err := s.conversationViewMeta(ctx, conv, in.UserID)
 	if err != nil {
 		return nil, err
 	}
 
-	page := buildMessageHistoryPage(rows, limit)
-	if conv.Type == model.ConversationTypeGroup {
-		messageIDs := make([]bson.ObjectID, 0, len(page.Items))
-		for _, item := range page.Items {
+	var rows []model.Message
+	if direction == "before" {
+		rows, err = s.chat.ListMessagesByConversationBefore(ctx, conversationID, in.UserID, cursor, limit+1)
+	} else {
+		rows, err = s.chat.ListMessagesByConversationAfter(ctx, conversationID, in.UserID, cursor, limit+1)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var page *MessageHistoryResponse
+	if direction == "before" {
+		page = buildMessageHistoryBeforePage(rows, limit)
+	} else {
+		page = buildMessageHistoryPage(rows, limit)
+	}
+	page.Direction = direction
+	if err := s.enrichHistoryItems(ctx, in.UserID, conv.Type, page.Items); err != nil {
+		return nil, err
+	}
+	page.CanMessage = meta.CanMessage
+	page.Online = meta.Online
+	page.LastSeenAt = meta.LastSeenAt
+	return page, nil
+}
+
+// ListMessagesAround returns a small chronological window around a target message.
+// Used for WhatsApp-style search jump without loading tens of thousands of rows.
+func (s *Service) ListMessagesAround(ctx context.Context, in ListMessagesAroundInput) (*MessageAroundResponse, error) {
+	conversationID, err := parseObjectID(in.ConversationID, "conversation_id")
+	if err != nil {
+		return nil, err
+	}
+	messageID, err := parseObjectID(in.MessageID, "message_id")
+	if err != nil {
+		return nil, err
+	}
+	beforeLimit, err := parseLimit(in.BeforeRaw, defaultAroundBefore, maxAroundSide)
+	if err != nil {
+		return nil, fmt.Errorf("%w: before must be a positive integer", ErrInvalidInput)
+	}
+	afterLimit, err := parseLimit(in.AfterRaw, defaultAroundAfter, maxAroundSide)
+	if err != nil {
+		return nil, fmt.Errorf("%w: after must be a positive integer", ErrInvalidInput)
+	}
+
+	conv, err := s.chat.FindConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv, err = s.authorizeConversationAccess(ctx, conv, in.UserID); err != nil {
+		return nil, err
+	}
+
+	found, err := s.chat.FindMessagesByIDs(ctx, []bson.ObjectID{messageID})
+	if err != nil {
+		return nil, err
+	}
+	if len(found) == 0 {
+		return nil, ErrMessageNotFound
+	}
+	target := found[0]
+	if target.ConversationID != conversationID {
+		return nil, ErrMessageNotFound
+	}
+	if messageDeletedFor(target, in.UserID) {
+		return nil, ErrMessageNotFound
+	}
+
+	anchor := &chatrepo.MessageCursor{CreatedAt: target.CreatedAt, ID: target.ID}
+	beforeRows, err := s.chat.ListMessagesByConversationBefore(ctx, conversationID, in.UserID, anchor, beforeLimit+1)
+	if err != nil {
+		return nil, err
+	}
+	afterRows, err := s.chat.ListMessagesByConversationAfter(ctx, conversationID, in.UserID, anchor, afterLimit+1)
+	if err != nil {
+		return nil, err
+	}
+
+	hasMoreBefore := int64(len(beforeRows)) > beforeLimit
+	if hasMoreBefore {
+		beforeRows = beforeRows[len(beforeRows)-int(beforeLimit):]
+	}
+	hasMoreAfter := int64(len(afterRows)) > afterLimit
+	if hasMoreAfter {
+		afterRows = afterRows[:afterLimit]
+	}
+
+	rows := make([]model.Message, 0, len(beforeRows)+1+len(afterRows))
+	rows = append(rows, beforeRows...)
+	rows = append(rows, target)
+	rows = append(rows, afterRows...)
+
+	items := make([]HistoryMessageItem, 0, len(rows))
+	for _, msg := range rows {
+		items = append(items, toHistoryMessageItem(msg))
+	}
+	if err := s.enrichHistoryItems(ctx, in.UserID, conv.Type, items); err != nil {
+		return nil, err
+	}
+
+	meta, err := s.conversationViewMeta(ctx, conv, in.UserID)
+	if err != nil {
+		return nil, err
+	}
+
+	resp := &MessageAroundResponse{
+		Items:           items,
+		TargetMessageID: target.ID.Hex(),
+		Before:          beforeLimit,
+		After:           afterLimit,
+		HasMoreBefore:   hasMoreBefore,
+		HasMoreAfter:    hasMoreAfter,
+		CanMessage:      meta.CanMessage,
+		Online:          meta.Online,
+		LastSeenAt:      meta.LastSeenAt,
+	}
+	if len(items) > 0 {
+		first := items[0].Cursor
+		last := items[len(items)-1].Cursor
+		resp.BeforeCursor = &first
+		resp.AfterCursor = &last
+	}
+	return resp, nil
+}
+
+type conversationViewMeta struct {
+	CanMessage bool
+	Online     bool
+	LastSeenAt *time.Time
+}
+
+func (s *Service) conversationViewMeta(ctx context.Context, conv *model.Conversation, userID bson.ObjectID) (conversationViewMeta, error) {
+	meta := conversationViewMeta{}
+	if conv == nil {
+		return meta, nil
+	}
+	switch conv.Type {
+	case model.ConversationTypePrivate:
+		if otherID, ok := otherParticipant(conv.Participants, userID); ok {
+			friends, err := s.chat.AreFriends(ctx, userID, otherID)
+			if err != nil {
+				return meta, err
+			}
+			meta.CanMessage = friends
+			meta.Online = s.onlineByIDs(ctx, []bson.ObjectID{otherID})[otherID.Hex()]
+			if !meta.Online && s.users != nil {
+				if other, err := s.users.FindByID(ctx, otherID); err != nil {
+					return meta, err
+				} else if other != nil {
+					meta.LastSeenAt = other.LastSeenAt
+				}
+			}
+		}
+	case model.ConversationTypeGroup:
+		meta.CanMessage = conv.IsActive() && conv.IsActiveMember(userID)
+	}
+	return meta, nil
+}
+
+func (s *Service) enrichHistoryItems(ctx context.Context, viewerID bson.ObjectID, convType string, items []HistoryMessageItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if convType == model.ConversationTypeGroup {
+		messageIDs := make([]bson.ObjectID, 0, len(items))
+		for _, item := range items {
 			if oid, err := bson.ObjectIDFromHex(item.MessageID); err == nil {
 				messageIDs = append(messageIDs, oid)
 			}
 		}
-		receipts, err := s.chat.FindReceiptsByMessageIDsForUser(ctx, in.UserID, messageIDs)
+		receipts, err := s.chat.FindReceiptsByMessageIDsForUser(ctx, viewerID, messageIDs)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		for i := range page.Items {
-			if page.Items[i].SenderID == in.UserID.Hex() {
-				page.Items[i].Status = model.MessageStatusSent
+		for i := range items {
+			if items[i].SenderID == viewerID.Hex() {
+				items[i].Status = model.MessageStatusSent
 				continue
 			}
-			if receipt, ok := receipts[page.Items[i].MessageID]; ok {
-				page.Items[i].Status = receipt.Status
+			if receipt, ok := receipts[items[i].MessageID]; ok {
+				items[i].Status = receipt.Status
 			}
 		}
 	}
+	if err := s.attachHistorySenders(ctx, items); err != nil {
+		return err
+	}
+	return s.attachHistoryReplies(ctx, viewerID, items)
+}
+
+func normalizeHistoryDirection(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "after":
+		return "after", nil
+	case "before":
+		return "before", nil
+	case "latest":
+		return "latest", nil
+	default:
+		return "", fmt.Errorf("%w: direction must be after, before, or latest", ErrInvalidInput)
+	}
+}
+
+// MessageSearchResponse is a paginated in-conversation text search page.
+type MessageSearchResponse struct {
+	Items      []HistoryMessageItem `json:"items"`
+	Limit      int64                `json:"limit"`
+	NextCursor *string              `json:"next_cursor"`
+	HasMore    bool                 `json:"has_more"`
+	Query      string               `json:"query"`
+}
+
+// SearchMessagesInput is the authenticated in-conversation message search query.
+type SearchMessagesInput struct {
+	UserID         bson.ObjectID
+	ConversationID string
+	QueryRaw       string
+	LimitRaw       string
+	CursorRaw      string
+}
+
+// SearchMessages finds text messages in a conversation matching q (substring, case-insensitive).
+// Results are newest-first. Cursor pages to older matches.
+func (s *Service) SearchMessages(ctx context.Context, in SearchMessagesInput) (*MessageSearchResponse, error) {
+	conversationID, err := parseObjectID(in.ConversationID, "conversation_id")
+	if err != nil {
+		return nil, err
+	}
+
+	query, err := normalizeSearchQuery(in.QueryRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	limit, err := parseLimit(in.LimitRaw, defaultSearchLimit, maxSearchLimit)
+	if err != nil {
+		return nil, err
+	}
+
+	before, err := decodeMessageCursor(in.CursorRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	conv, err := s.chat.FindConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = s.authorizeConversationAccess(ctx, conv, in.UserID); err != nil {
+		return nil, err
+	}
+
+	rows, err := s.chat.SearchMessagesInConversation(ctx, conversationID, in.UserID, query, before, limit+1)
+	if err != nil {
+		return nil, err
+	}
+
+	page := buildMessageSearchPage(rows, limit, query)
 	if err := s.attachHistorySenders(ctx, page.Items); err != nil {
 		return nil, err
 	}
-	page.CanMessage = canMessage
-	page.Online = online
-	page.LastSeenAt = lastSeenAt
+	if err := s.attachHistoryReplies(ctx, in.UserID, page.Items); err != nil {
+		return nil, err
+	}
 	return page, nil
+}
+
+func normalizeSearchQuery(raw string) (string, error) {
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		return "", fmt.Errorf("%w: q is required", ErrInvalidInput)
+	}
+	// Collapse internal whitespace so "hello   world" matches "hello world".
+	q = strings.Join(strings.FieldsFunc(q, unicode.IsSpace), " ")
+	if utf8.RuneCountInString(q) < minSearchQueryLength {
+		return "", fmt.Errorf("%w: q is required", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(q) > maxSearchQueryLength {
+		return "", fmt.Errorf("%w: q must be at most %d characters", ErrInvalidInput, maxSearchQueryLength)
+	}
+	return q, nil
+}
+
+func buildMessageSearchPage(rows []model.Message, limit int64, query string) *MessageSearchResponse {
+	hasMore := int64(len(rows)) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+
+	items := make([]HistoryMessageItem, 0, len(rows))
+	for _, msg := range rows {
+		items = append(items, toHistoryMessageItem(msg))
+	}
+
+	var nextCursor *string
+	if hasMore && len(rows) > 0 {
+		last := rows[len(rows)-1]
+		encoded := encodeMessageCursor(last.CreatedAt, last.ID)
+		nextCursor = &encoded
+	}
+
+	return &MessageSearchResponse{
+		Items:      items,
+		Limit:      limit,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+		Query:      query,
+	}
 }
 
 // attachHistorySenders fills sender username / display_name / profile_image on history items.
@@ -1309,16 +1805,242 @@ func (s *Service) messageResponseWithSender(ctx context.Context, msg *model.Mess
 	if msg == nil {
 		return resp, nil
 	}
-	if s == nil || s.users == nil {
+	if s != nil && s.users != nil {
+		user, err := s.users.FindByID(ctx, msg.SenderID)
+		if err != nil {
+			return nil, err
+		}
+		resp.Sender = toMessageSender(msg.SenderID, user)
+	} else {
 		resp.Sender = toMessageSender(msg.SenderID, nil)
-		return resp, nil
 	}
-	user, err := s.users.FindByID(ctx, msg.SenderID)
+	if err := s.attachMessageReplyPreview(ctx, msg.SenderID, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// resolveReplyToMessageID validates an optional reply target in the same conversation.
+// The target must still be visible to the sender (not delete-for-me hidden).
+func (s *Service) resolveReplyToMessageID(
+	ctx context.Context,
+	conversationID, senderID bson.ObjectID,
+	replyToRaw string,
+) (*bson.ObjectID, error) {
+	raw := strings.TrimSpace(replyToRaw)
+	if raw == "" {
+		return nil, nil
+	}
+	replyID, err := parseObjectID(raw, "reply_to_message_id")
 	if err != nil {
 		return nil, err
 	}
-	resp.Sender = toMessageSender(msg.SenderID, user)
-	return resp, nil
+	messages, err := s.chat.FindMessagesByIDs(ctx, []bson.ObjectID{replyID})
+	if err != nil {
+		return nil, err
+	}
+	if len(messages) == 0 {
+		return nil, ErrMessageNotFound
+	}
+	target := messages[0]
+	if target.ConversationID != conversationID {
+		return nil, fmt.Errorf("%w: reply_to_message_id must be in this conversation", ErrInvalidInput)
+	}
+	if messageDeletedFor(target, senderID) {
+		return nil, ErrMessageNotFound
+	}
+	return &replyID, nil
+}
+
+func messageDeletedFor(msg model.Message, userID bson.ObjectID) bool {
+	for _, id := range msg.DeletedFor {
+		if id == userID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) attachMessageReplyPreview(ctx context.Context, viewerID bson.ObjectID, resp *MessageResponse) error {
+	if s == nil || resp == nil || resp.ReplyToMessageID == nil || *resp.ReplyToMessageID == "" {
+		return nil
+	}
+	preview, err := s.buildReplyPreview(ctx, viewerID, *resp.ReplyToMessageID)
+	if err != nil {
+		return err
+	}
+	resp.ReplyTo = preview
+	return nil
+}
+
+// attachLastMessageReplies fills reply_to previews on conversation list last_message rows.
+func (s *Service) attachLastMessageReplies(ctx context.Context, items []ConversationListItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]bson.ObjectID, 0)
+	seen := map[string]struct{}{}
+	for _, item := range items {
+		last := item.LastMessage
+		if last == nil || last.ReplyToMessageID == nil || *last.ReplyToMessageID == "" {
+			continue
+		}
+		if _, ok := seen[*last.ReplyToMessageID]; ok {
+			continue
+		}
+		oid, err := bson.ObjectIDFromHex(*last.ReplyToMessageID)
+		if err != nil {
+			continue
+		}
+		seen[*last.ReplyToMessageID] = struct{}{}
+		ids = append(ids, oid)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	messages, err := s.chat.FindMessagesByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	byID := make(map[string]model.Message, len(messages))
+	senderIDs := make([]bson.ObjectID, 0, len(messages))
+	senderSeen := map[string]struct{}{}
+	for _, msg := range messages {
+		byID[msg.ID.Hex()] = msg
+		if _, ok := senderSeen[msg.SenderID.Hex()]; ok {
+			continue
+		}
+		senderSeen[msg.SenderID.Hex()] = struct{}{}
+		senderIDs = append(senderIDs, msg.SenderID)
+	}
+	users, err := s.usersByID(ctx, senderIDs)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		last := items[i].LastMessage
+		if last == nil || last.ReplyToMessageID == nil {
+			continue
+		}
+		msg, ok := byID[*last.ReplyToMessageID]
+		if !ok {
+			last.ReplyTo = &MessageReplyPreview{
+				MessageID: *last.ReplyToMessageID,
+				Deleted:   true,
+			}
+			continue
+		}
+		last.ReplyTo = replyPreviewFromMessage(msg, users[msg.SenderID.Hex()])
+	}
+	return nil
+}
+
+func (s *Service) attachHistoryReplies(ctx context.Context, viewerID bson.ObjectID, items []HistoryMessageItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]bson.ObjectID, 0)
+	seen := map[string]struct{}{}
+	for _, item := range items {
+		if item.ReplyToMessageID == nil || *item.ReplyToMessageID == "" {
+			continue
+		}
+		if _, ok := seen[*item.ReplyToMessageID]; ok {
+			continue
+		}
+		oid, err := bson.ObjectIDFromHex(*item.ReplyToMessageID)
+		if err != nil {
+			continue
+		}
+		seen[*item.ReplyToMessageID] = struct{}{}
+		ids = append(ids, oid)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	messages, err := s.chat.FindMessagesByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	byID := make(map[string]model.Message, len(messages))
+	senderIDs := make([]bson.ObjectID, 0, len(messages))
+	senderSeen := map[string]struct{}{}
+	for _, msg := range messages {
+		byID[msg.ID.Hex()] = msg
+		if _, ok := senderSeen[msg.SenderID.Hex()]; ok {
+			continue
+		}
+		senderSeen[msg.SenderID.Hex()] = struct{}{}
+		senderIDs = append(senderIDs, msg.SenderID)
+	}
+	users, err := s.usersByID(ctx, senderIDs)
+	if err != nil {
+		return err
+	}
+	_ = viewerID
+	for i := range items {
+		if items[i].ReplyToMessageID == nil {
+			continue
+		}
+		msg, ok := byID[*items[i].ReplyToMessageID]
+		if !ok {
+			items[i].ReplyTo = &MessageReplyPreview{
+				MessageID: *items[i].ReplyToMessageID,
+				Deleted:   true,
+			}
+			continue
+		}
+		items[i].ReplyTo = replyPreviewFromMessage(msg, users[msg.SenderID.Hex()])
+	}
+	return nil
+}
+
+func (s *Service) buildReplyPreview(ctx context.Context, viewerID bson.ObjectID, replyToID string) (*MessageReplyPreview, error) {
+	_ = viewerID
+	oid, err := bson.ObjectIDFromHex(replyToID)
+	if err != nil {
+		return &MessageReplyPreview{MessageID: replyToID, Deleted: true}, nil
+	}
+	messages, err := s.chat.FindMessagesByIDs(ctx, []bson.ObjectID{oid})
+	if err != nil {
+		return nil, err
+	}
+	if len(messages) == 0 {
+		return &MessageReplyPreview{MessageID: replyToID, Deleted: true}, nil
+	}
+	msg := messages[0]
+	var user *authmodel.User
+	if s.users != nil {
+		user, err = s.users.FindByID(ctx, msg.SenderID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return replyPreviewFromMessage(msg, user), nil
+}
+
+func replyPreviewFromMessage(msg model.Message, user *authmodel.User) *MessageReplyPreview {
+	preview := &MessageReplyPreview{
+		MessageID:   msg.ID.Hex(),
+		SenderID:    msg.SenderID.Hex(),
+		Sender:      toMessageSender(msg.SenderID, user),
+		MessageType: msg.MessageType,
+		Content:     truncateReplyContent(msg.Content),
+		MediaID:     mediaIDString(msg.MediaID),
+	}
+	if preview.MediaID != nil {
+		preview.URL = mediaURLString(*preview.MediaID)
+	}
+	return preview
+}
+
+func truncateReplyContent(content string) string {
+	const maxRunes = 200
+	runes := []rune(strings.TrimSpace(content))
+	if len(runes) <= maxRunes {
+		return string(runes)
+	}
+	return string(runes[:maxRunes]) + "…"
 }
 
 func toMessageSender(userID bson.ObjectID, user *authmodel.User) *MessageSender {
@@ -1416,18 +2138,47 @@ func buildMessageHistoryPage(rows []model.Message, limit int64) *MessageHistoryR
 	}
 }
 
+// buildMessageHistoryBeforePage trims the oldest overflow row and points next_cursor
+// at the oldest remaining message (for the next older page).
+func buildMessageHistoryBeforePage(rows []model.Message, limit int64) *MessageHistoryResponse {
+	hasMore := int64(len(rows)) > limit
+	if hasMore {
+		rows = rows[len(rows)-int(limit):]
+	}
+
+	items := make([]HistoryMessageItem, 0, len(rows))
+	for _, msg := range rows {
+		items = append(items, toHistoryMessageItem(msg))
+	}
+
+	var nextCursor *string
+	if hasMore && len(rows) > 0 {
+		first := rows[0]
+		encoded := encodeMessageCursor(first.CreatedAt, first.ID)
+		nextCursor = &encoded
+	}
+
+	return &MessageHistoryResponse{
+		Items:      items,
+		Limit:      limit,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+	}
+}
+
 func toHistoryMessageItem(msg model.Message) HistoryMessageItem {
 	item := HistoryMessageItem{
-		MessageID:       msg.ID.Hex(),
-		ConversationID:  msg.ConversationID.Hex(),
-		SenderID:        msg.SenderID.Hex(),
-		MessageType:     msg.MessageType,
-		Content:         msg.Content,
-		MediaID:         mediaIDString(msg.MediaID),
-		DurationSeconds: cloneIntPtr(msg.DurationSeconds),
-		Status:          msg.Status,
-		CreatedAt:       msg.CreatedAt,
-		Cursor:          encodeMessageCursor(msg.CreatedAt, msg.ID),
+		MessageID:        msg.ID.Hex(),
+		ConversationID:   msg.ConversationID.Hex(),
+		SenderID:         msg.SenderID.Hex(),
+		MessageType:      msg.MessageType,
+		Content:          msg.Content,
+		MediaID:          mediaIDString(msg.MediaID),
+		DurationSeconds:  cloneIntPtr(msg.DurationSeconds),
+		ReplyToMessageID: mediaIDString(msg.ReplyToMessageID),
+		Status:           msg.Status,
+		CreatedAt:        msg.CreatedAt,
+		Cursor:           encodeMessageCursor(msg.CreatedAt, msg.ID),
 	}
 	if !msg.ReceiverID.IsZero() {
 		item.ReceiverID = msg.ReceiverID.Hex()
@@ -1573,16 +2324,17 @@ func toConversationResponse(conv *model.Conversation, created bool) *Conversatio
 
 func toMessageResponse(msg *model.Message) *MessageResponse {
 	resp := &MessageResponse{
-		ID:              msg.ID.Hex(),
-		ConversationID:  msg.ConversationID.Hex(),
-		SenderID:        msg.SenderID.Hex(),
-		MessageType:     msg.MessageType,
-		Content:         msg.Content,
-		MediaID:         mediaIDString(msg.MediaID),
-		DurationSeconds: cloneIntPtr(msg.DurationSeconds),
-		Status:          msg.Status,
-		CreatedAt:       msg.CreatedAt,
-		UpdatedAt:       msg.UpdatedAt,
+		ID:               msg.ID.Hex(),
+		ConversationID:   msg.ConversationID.Hex(),
+		SenderID:         msg.SenderID.Hex(),
+		MessageType:      msg.MessageType,
+		Content:          msg.Content,
+		MediaID:          mediaIDString(msg.MediaID),
+		DurationSeconds:  cloneIntPtr(msg.DurationSeconds),
+		ReplyToMessageID: mediaIDString(msg.ReplyToMessageID),
+		Status:           msg.Status,
+		CreatedAt:        msg.CreatedAt,
+		UpdatedAt:        msg.UpdatedAt,
 	}
 	if !msg.ReceiverID.IsZero() {
 		resp.ReceiverID = msg.ReceiverID.Hex()

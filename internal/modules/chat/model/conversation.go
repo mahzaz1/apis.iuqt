@@ -38,6 +38,9 @@ type Conversation struct {
 	CreatedAt     time.Time  `bson:"created_at" json:"created_at"`
 	UpdatedAt     time.Time  `bson:"updated_at" json:"updated_at"`
 	LastMessageAt *time.Time `bson:"last_message_at,omitempty" json:"last_message_at,omitempty"`
+	// HiddenFor lists user IDs who deleted/hid this chat for themselves only.
+	// Cleared for a user when a new message is posted (chat reappears in their inbox).
+	HiddenFor []bson.ObjectID `bson:"hidden_for,omitempty" json:"hidden_for,omitempty"`
 }
 
 // IsActive reports whether the conversation accepts new messages / membership ops.

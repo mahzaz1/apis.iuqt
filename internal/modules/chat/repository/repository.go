@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"apis.iuqt/internal/modules/chat/model"
@@ -391,23 +392,29 @@ func (r *Repository) ListConversationsByUser(ctx context.Context, userID bson.Ob
 	}
 
 	filter := bson.M{
-		"$or": []bson.M{
+		"$and": []bson.M{
 			{
-				"type":         model.ConversationTypePrivate,
-				"participants": userID,
+				"$or": []bson.M{
+					{
+						"type":         model.ConversationTypePrivate,
+						"participants": userID,
+					},
+					{
+						"type":         model.ConversationTypeGroup,
+						"participants": userID,
+					},
+					{
+						"type":            model.ConversationTypeGroup,
+						"members.user_id": userID,
+					},
+					{
+						"type": model.ConversationTypeGroup,
+						"_id":  bson.M{"$in": touchedGroupIDs},
+					},
+				},
 			},
-			{
-				"type":         model.ConversationTypeGroup,
-				"participants": userID,
-			},
-			{
-				"type":            model.ConversationTypeGroup,
-				"members.user_id": userID,
-			},
-			{
-				"type": model.ConversationTypeGroup,
-				"_id":  bson.M{"$in": touchedGroupIDs},
-			},
+			// Delete-chat-for-me: omit conversations the viewer hid until a new message un-hides them.
+			{"hidden_for": bson.M{"$nin": []bson.ObjectID{userID}}},
 		},
 	}
 	if archivedOnly {
@@ -625,15 +632,19 @@ func containsObjectID(ids []bson.ObjectID, target bson.ObjectID) bool {
 	return false
 }
 
-// FindLatestMessagesByConversationIDs returns the newest message for each conversation ID.
-func (r *Repository) FindLatestMessagesByConversationIDs(ctx context.Context, conversationIDs []bson.ObjectID) (map[string]*model.Message, error) {
+// FindLatestMessagesByConversationIDs returns the newest visible message for each conversation
+// from viewerID's perspective (skips messages the viewer deleted for themselves).
+func (r *Repository) FindLatestMessagesByConversationIDs(ctx context.Context, conversationIDs []bson.ObjectID, viewerID bson.ObjectID) (map[string]*model.Message, error) {
 	out := make(map[string]*model.Message, len(conversationIDs))
 	if len(conversationIDs) == 0 {
 		return out, nil
 	}
 
 	pipeline := mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"conversation_id": bson.M{"$in": conversationIDs}}}},
+		{{Key: "$match", Value: bson.M{
+			"conversation_id": bson.M{"$in": conversationIDs},
+			"deleted_for":     bson.M{"$nin": []bson.ObjectID{viewerID}},
+		}}},
 		{{Key: "$sort", Value: bson.D{{Key: "created_at", Value: -1}, {Key: "_id", Value: -1}}}},
 		{{Key: "$group", Value: bson.M{
 			"_id": "$conversation_id",
@@ -752,14 +763,19 @@ type MessageCursor struct {
 }
 
 // ListMessagesByConversationAfter returns messages after the optional cursor in chronological order.
-// Callers should request limit+1 to detect whether another page exists.
+// Messages the viewer deleted for themselves are omitted. Callers should request limit+1 to detect
+// whether another page exists.
 func (r *Repository) ListMessagesByConversationAfter(
 	ctx context.Context,
 	conversationID bson.ObjectID,
+	viewerID bson.ObjectID,
 	after *MessageCursor,
 	limit int64,
 ) ([]model.Message, error) {
-	filter := bson.M{"conversation_id": conversationID}
+	filter := bson.M{
+		"conversation_id": conversationID,
+		"deleted_for":     bson.M{"$nin": []bson.ObjectID{viewerID}},
+	}
 	if after != nil {
 		filter["$or"] = []bson.M{
 			{"created_at": bson.M{"$gt": after.CreatedAt}},
@@ -783,6 +799,62 @@ func (r *Repository) ListMessagesByConversationAfter(
 	}
 	defer cursor.Close(ctx)
 
+	items, err := decodeMessageCursorResults(ctx, cursor)
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// ListMessagesByConversationBefore returns up to limit messages strictly before the optional
+// cursor, in chronological (ASC) order. A nil before cursor means the newest page.
+// Callers should request limit+1 to detect whether another older page exists.
+func (r *Repository) ListMessagesByConversationBefore(
+	ctx context.Context,
+	conversationID bson.ObjectID,
+	viewerID bson.ObjectID,
+	before *MessageCursor,
+	limit int64,
+) ([]model.Message, error) {
+	filter := bson.M{
+		"conversation_id": conversationID,
+		"deleted_for":     bson.M{"$nin": []bson.ObjectID{viewerID}},
+	}
+	if before != nil {
+		filter["$or"] = []bson.M{
+			{"created_at": bson.M{"$lt": before.CreatedAt}},
+			{
+				"created_at": before.CreatedAt,
+				"_id":        bson.M{"$lt": before.ID},
+			},
+		}
+	}
+
+	opts := options.Find().
+		SetSort(bson.D{
+			{Key: "created_at", Value: -1},
+			{Key: "_id", Value: -1},
+		}).
+		SetLimit(limit)
+
+	cursor, err := r.messages.Find(ctx, filter, opts)
+	if err != nil {
+		return nil, fmt.Errorf("list messages before cursor: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	items, err := decodeMessageCursorResults(ctx, cursor)
+	if err != nil {
+		return nil, err
+	}
+	// Fetched newest-first; reverse to chronological ASC for callers.
+	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+		items[i], items[j] = items[j], items[i]
+	}
+	return items, nil
+}
+
+func decodeMessageCursorResults(ctx context.Context, cursor *mongo.Cursor) ([]model.Message, error) {
 	var items []model.Message
 	for cursor.Next(ctx) {
 		var msg model.Message
@@ -792,7 +864,69 @@ func (r *Repository) ListMessagesByConversationAfter(
 		items = append(items, msg)
 	}
 	if err := cursor.Err(); err != nil {
-		return nil, fmt.Errorf("iterate messages after cursor: %w", err)
+		return nil, fmt.Errorf("iterate messages: %w", err)
+	}
+	if items == nil {
+		items = []model.Message{}
+	}
+	return items, nil
+}
+
+// SearchMessagesInConversation returns text messages whose content contains query,
+// newest first. Messages the viewer deleted for themselves are omitted.
+// before is an exclusive cursor for paging to older matches (created_at/_id less than).
+// Callers should request limit+1 to detect whether another page exists.
+func (r *Repository) SearchMessagesInConversation(
+	ctx context.Context,
+	conversationID bson.ObjectID,
+	viewerID bson.ObjectID,
+	query string,
+	before *MessageCursor,
+	limit int64,
+) ([]model.Message, error) {
+	escaped := regexp.QuoteMeta(query)
+	filter := bson.M{
+		"conversation_id": conversationID,
+		"deleted_for":     bson.M{"$nin": []bson.ObjectID{viewerID}},
+		"message_type":    model.MessageTypeText,
+		"content": bson.M{
+			"$regex":   escaped,
+			"$options": "i",
+		},
+	}
+	if before != nil {
+		filter["$or"] = []bson.M{
+			{"created_at": bson.M{"$lt": before.CreatedAt}},
+			{
+				"created_at": before.CreatedAt,
+				"_id":        bson.M{"$lt": before.ID},
+			},
+		}
+	}
+
+	opts := options.Find().
+		SetSort(bson.D{
+			{Key: "created_at", Value: -1},
+			{Key: "_id", Value: -1},
+		}).
+		SetLimit(limit)
+
+	cursor, err := r.messages.Find(ctx, filter, opts)
+	if err != nil {
+		return nil, fmt.Errorf("search messages: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	var items []model.Message
+	for cursor.Next(ctx) {
+		var msg model.Message
+		if err := cursor.Decode(&msg); err != nil {
+			return nil, fmt.Errorf("decode search message: %w", err)
+		}
+		items = append(items, msg)
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate search messages: %w", err)
 	}
 	if items == nil {
 		items = []model.Message{}
@@ -817,6 +951,7 @@ func (r *Repository) CountUnreadByConversations(
 			"receiver_id":     receiverID,
 			"conversation_id": bson.M{"$in": conversationIDs},
 			"status":          bson.M{"$ne": model.MessageStatusRead},
+			"deleted_for":     bson.M{"$nin": []bson.ObjectID{receiverID}},
 		}}},
 		{{Key: "$group", Value: bson.M{
 			"_id":   "$conversation_id",
@@ -851,6 +986,7 @@ func (r *Repository) CountUnreadTotal(ctx context.Context, receiverID bson.Objec
 	total, err := r.messages.CountDocuments(ctx, bson.M{
 		"receiver_id": receiverID,
 		"status":      bson.M{"$ne": model.MessageStatusRead},
+		"deleted_for": bson.M{"$nin": []bson.ObjectID{receiverID}},
 	})
 	if err != nil {
 		return 0, fmt.Errorf("count total unread: %w", err)
@@ -867,11 +1003,86 @@ func (r *Repository) CountUnreadInConversation(
 		"receiver_id":     receiverID,
 		"conversation_id": conversationID,
 		"status":          bson.M{"$ne": model.MessageStatusRead},
+		"deleted_for":     bson.M{"$nin": []bson.ObjectID{receiverID}},
 	})
 	if err != nil {
 		return 0, fmt.Errorf("count conversation unread: %w", err)
 	}
 	return total, nil
+}
+
+// MarkMessagesDeletedForUser adds userID to deleted_for on the given messages (delete for me).
+// Messages must already belong to conversationID; callers validate existence first.
+func (r *Repository) MarkMessagesDeletedForUser(
+	ctx context.Context,
+	conversationID, userID bson.ObjectID,
+	messageIDs []bson.ObjectID,
+	deletedAt time.Time,
+) error {
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	deletedAt = deletedAt.UTC()
+	_, err := r.messages.UpdateMany(ctx, bson.M{
+		"_id":             bson.M{"$in": messageIDs},
+		"conversation_id": conversationID,
+	}, bson.M{
+		"$addToSet": bson.M{"deleted_for": userID},
+		"$set":      bson.M{"updated_at": deletedAt},
+	})
+	if err != nil {
+		return fmt.Errorf("mark messages deleted for user: %w", err)
+	}
+	return nil
+}
+
+// MarkAllMessagesDeletedForUser hides every message in a conversation for one user.
+func (r *Repository) MarkAllMessagesDeletedForUser(
+	ctx context.Context,
+	conversationID, userID bson.ObjectID,
+	deletedAt time.Time,
+) error {
+	deletedAt = deletedAt.UTC()
+	_, err := r.messages.UpdateMany(ctx, bson.M{
+		"conversation_id": conversationID,
+	}, bson.M{
+		"$addToSet": bson.M{"deleted_for": userID},
+		"$set":      bson.M{"updated_at": deletedAt},
+	})
+	if err != nil {
+		return fmt.Errorf("mark all messages deleted for user: %w", err)
+	}
+	return nil
+}
+
+// HideConversationForUser marks a conversation hidden in the caller's inbox only.
+func (r *Repository) HideConversationForUser(ctx context.Context, conversationID, userID bson.ObjectID) error {
+	result, err := r.conversations.UpdateOne(ctx, bson.M{"_id": conversationID}, bson.M{
+		"$addToSet": bson.M{"hidden_for": userID},
+		"$set":      bson.M{"updated_at": time.Now().UTC()},
+	})
+	if err != nil {
+		return fmt.Errorf("hide conversation for user: %w", err)
+	}
+	if result.MatchedCount == 0 {
+		return ErrConversationNotFound
+	}
+	return nil
+}
+
+// ClearConversationHiddenForUsers removes hide flags so chats can reappear in those users' inboxes.
+func (r *Repository) ClearConversationHiddenForUsers(ctx context.Context, conversationID bson.ObjectID, userIDs []bson.ObjectID) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
+	_, err := r.conversations.UpdateOne(ctx, bson.M{"_id": conversationID}, bson.M{
+		"$pull": bson.M{"hidden_for": bson.M{"$in": userIDs}},
+		"$set":  bson.M{"updated_at": time.Now().UTC()},
+	})
+	if err != nil {
+		return fmt.Errorf("clear conversation hidden for users: %w", err)
+	}
+	return nil
 }
 
 // FindMessagesByIDs returns messages for the given IDs. Missing IDs are omitted.
@@ -1274,6 +1485,22 @@ func (r *Repository) FindReceiptsByMessageIDsForUser(
 	return out, nil
 }
 
+// groupUnreadVisibleMatch stages exclude receipts whose message the user deleted for themselves.
+func groupUnreadVisibleMatch(userID bson.ObjectID) mongo.Pipeline {
+	return mongo.Pipeline{
+		{{Key: "$lookup", Value: bson.M{
+			"from":         messagesCollection,
+			"localField":   "message_id",
+			"foreignField": "_id",
+			"as":           "msg",
+		}}},
+		{{Key: "$unwind", Value: "$msg"}},
+		{{Key: "$match", Value: bson.M{
+			"msg.deleted_for": bson.M{"$nin": []bson.ObjectID{userID}},
+		}}},
+	}
+}
+
 // CountGroupUnreadByConversations returns unread group receipt counts for the user.
 func (r *Repository) CountGroupUnreadByConversations(
 	ctx context.Context,
@@ -1290,11 +1517,12 @@ func (r *Repository) CountGroupUnreadByConversations(
 			"conversation_id": bson.M{"$in": conversationIDs},
 			"status":          bson.M{"$ne": model.MessageStatusRead},
 		}}},
-		{{Key: "$group", Value: bson.M{
-			"_id":   "$conversation_id",
-			"count": bson.M{"$sum": 1},
-		}}},
 	}
+	pipeline = append(pipeline, groupUnreadVisibleMatch(userID)...)
+	pipeline = append(pipeline, bson.D{{Key: "$group", Value: bson.M{
+		"_id":   "$conversation_id",
+		"count": bson.M{"$sum": 1},
+	}}})
 	cursor, err := r.messageReceipts.Aggregate(ctx, pipeline)
 	if err != nil {
 		return nil, fmt.Errorf("aggregate group unread by conversation: %w", err)
@@ -1318,14 +1546,29 @@ func (r *Repository) CountGroupUnreadByConversations(
 
 // CountGroupUnreadTotal returns all unread group receipts for the user.
 func (r *Repository) CountGroupUnreadTotal(ctx context.Context, userID bson.ObjectID) (int64, error) {
-	total, err := r.messageReceipts.CountDocuments(ctx, bson.M{
-		"user_id": userID,
-		"status":  bson.M{"$ne": model.MessageStatusRead},
-	})
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{
+			"user_id": userID,
+			"status":  bson.M{"$ne": model.MessageStatusRead},
+		}}},
+	}
+	pipeline = append(pipeline, groupUnreadVisibleMatch(userID)...)
+	pipeline = append(pipeline, bson.D{{Key: "$count", Value: "count"}})
+	cursor, err := r.messageReceipts.Aggregate(ctx, pipeline)
 	if err != nil {
 		return 0, fmt.Errorf("count total group unread: %w", err)
 	}
-	return total, nil
+	defer cursor.Close(ctx)
+	if !cursor.Next(ctx) {
+		return 0, cursor.Err()
+	}
+	var row struct {
+		Count int64 `bson:"count"`
+	}
+	if err := cursor.Decode(&row); err != nil {
+		return 0, fmt.Errorf("decode total group unread: %w", err)
+	}
+	return row.Count, nil
 }
 
 // CountGroupUnreadInConversation returns unread group receipts for one conversation.
@@ -1333,15 +1576,30 @@ func (r *Repository) CountGroupUnreadInConversation(
 	ctx context.Context,
 	userID, conversationID bson.ObjectID,
 ) (int64, error) {
-	total, err := r.messageReceipts.CountDocuments(ctx, bson.M{
-		"user_id":         userID,
-		"conversation_id": conversationID,
-		"status":          bson.M{"$ne": model.MessageStatusRead},
-	})
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{
+			"user_id":         userID,
+			"conversation_id": conversationID,
+			"status":          bson.M{"$ne": model.MessageStatusRead},
+		}}},
+	}
+	pipeline = append(pipeline, groupUnreadVisibleMatch(userID)...)
+	pipeline = append(pipeline, bson.D{{Key: "$count", Value: "count"}})
+	cursor, err := r.messageReceipts.Aggregate(ctx, pipeline)
 	if err != nil {
 		return 0, fmt.Errorf("count group conversation unread: %w", err)
 	}
-	return total, nil
+	defer cursor.Close(ctx)
+	if !cursor.Next(ctx) {
+		return 0, cursor.Err()
+	}
+	var row struct {
+		Count int64 `bson:"count"`
+	}
+	if err := cursor.Decode(&row); err != nil {
+		return 0, fmt.Errorf("decode group conversation unread: %w", err)
+	}
+	return row.Count, nil
 }
 
 // ListArchivedConversationIDs returns conversation IDs this user has archived.

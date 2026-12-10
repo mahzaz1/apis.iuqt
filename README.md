@@ -10,7 +10,7 @@ Multi-region social and communication backend for IUQT.
 - NATS JetStream
 - WebSocket
 - LiveKit (voice/video calls; one Cloud project for local + international; see `docs/LIVEKIT_CALLING_PLAN.md`)
-- Cloudinary
+- Local media storage (authenticated upload / retrieval)
 
 ## Run
 

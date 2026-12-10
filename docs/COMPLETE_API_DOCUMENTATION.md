@@ -434,7 +434,7 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 | `profile_image` | Empty string clears avatar. Non-empty URL is **rejected** |
 | Empty `gender` / `address` | Clears that field |
 
-**Do not** send Cloudinary URLs. Upload `file` instead.
+**Do not** send external image URLs. Upload `file` instead.
 
 ---
 
@@ -920,6 +920,22 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
       "media_id": null,
       "url": null,
       "duration_seconds": null,
+      "reply_to_message_id": "...",
+      "reply_to": {
+        "message_id": "...",
+        "sender_id": "...",
+        "sender": {
+          "user_id": "...",
+          "username": "bob",
+          "display_name": "Bob",
+          "profile_image": null
+        },
+        "message_type": "text",
+        "content": "Original text…",
+        "media_id": null,
+        "url": null,
+        "deleted": false
+      },
       "status": "read",
       "created_at": "...",
       "cursor": "opaque-cursor-string"
@@ -932,7 +948,7 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 
 *(Exact pagination field names follow API response; use `cursor` / `next_cursor` / `has_more` as returned.)*
 
-**How it behaves:** Cursor-based history for offline catch-up. Deduplicate with live WS by `message_id`. Media items include `media_id` / `url` / `duration_seconds`.
+**How it behaves:** Cursor-based history for offline catch-up. Deduplicate with live WS by `message_id`. Media items include `media_id` / `url` / `duration_seconds`. Replies include `reply_to` quote preview (own or peer message). If the original is gone, `reply_to.deleted` is `true`.
 
 ---
 
@@ -944,12 +960,15 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 **Payload**
 
 ```json
-{ "content": "Hello" }
+{
+  "content": "Hello",
+  "reply_to_message_id": "<optional message id in this conversation>"
+}
 ```
 
-**Response — 201:** message object (`id` / `message_id`, status `sent`, etc.)
+**Response — 201:** message object (`id` / `message_id`, status `sent`, optional `reply_to` / `reply_to_message_id`, etc.)
 
-**How it behaves:** Sends text in an existing conversation you can message. Prefer WebSocket `message.send` for realtime UX; HTTP still works.
+**How it behaves:** Sends text in an existing conversation you can message. Optional WhatsApp-style reply to your own or another participant’s visible message. Prefer WebSocket `message.send` for realtime UX; HTTP still works.
 
 ---
 
@@ -964,14 +983,16 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 {
   "media_id": "<from upload>",
   "type": "image",
-  "duration_seconds": 18
+  "duration_seconds": 18,
+  "reply_to_message_id": "<optional>"
 }
 ```
 
 - `type`: `image` \| `video` \| `audio`
 - `duration_seconds`: for audio (optional/required per validation)
+- `reply_to_message_id`: optional WhatsApp-style reply target in this conversation
 
-**Response — 201:** message object
+**Response — 201:** message object (includes `reply_to` when replying)
 
 **How it behaves:** Attach previously uploaded media. Upload first via `/media/upload`.
 
@@ -1221,7 +1242,11 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 ```json
 {
   "type": "message.send",
-  "data": { "conversation_id": "...", "content": "Hello" }
+  "data": {
+    "conversation_id": "...",
+    "content": "Hello",
+    "reply_to_message_id": "<optional>"
+  }
 }
 ```
 
@@ -1230,14 +1255,22 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 ```json
 {
   "type": "message.send_image",
-  "data": { "conversation_id": "...", "media_id": "..." }
+  "data": {
+    "conversation_id": "...",
+    "media_id": "...",
+    "reply_to_message_id": "<optional>"
+  }
 }
 ```
 
 ```json
 {
   "type": "message.send_video",
-  "data": { "conversation_id": "...", "media_id": "..." }
+  "data": {
+    "conversation_id": "...",
+    "media_id": "...",
+    "reply_to_message_id": "<optional>"
+  }
 }
 ```
 

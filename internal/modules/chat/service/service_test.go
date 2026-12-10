@@ -197,12 +197,14 @@ func TestToLastMessageSummary(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
+	replyTo := bson.NewObjectID()
 	msg := &model.Message{
-		ID:          bson.NewObjectID(),
-		SenderID:    bson.NewObjectID(),
-		Content:     "hello",
-		MessageType: model.MessageTypeText,
-		CreatedAt:   now,
+		ID:               bson.NewObjectID(),
+		SenderID:         bson.NewObjectID(),
+		Content:          "hello",
+		MessageType:      model.MessageTypeText,
+		ReplyToMessageID: &replyTo,
+		CreatedAt:        now,
 	}
 	got := toLastMessageSummary(msg)
 	if got == nil || got.MessageID != msg.ID.Hex() || got.Content != "hello" || got.SenderID != msg.SenderID.Hex() {
@@ -210,6 +212,12 @@ func TestToLastMessageSummary(t *testing.T) {
 	}
 	if got.Sender == nil || got.Sender.UserID != msg.SenderID.Hex() {
 		t.Fatalf("expected sender stub, got %+v", got.Sender)
+	}
+	if got.ReplyToMessageID == nil || *got.ReplyToMessageID != replyTo.Hex() {
+		t.Fatalf("expected reply_to_message_id %s, got %+v", replyTo.Hex(), got.ReplyToMessageID)
+	}
+	if got.Status != model.MessageStatusSent {
+		t.Fatalf("expected default status sent, got %q", got.Status)
 	}
 
 	named := toLastMessageSummary(msg, map[string]*authmodel.User{

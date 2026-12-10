@@ -35,10 +35,15 @@ type Message struct {
 	Content         string         `bson:"content" json:"content"`
 	MediaID         *bson.ObjectID `bson:"media_id,omitempty" json:"media_id,omitempty"`
 	DurationSeconds *int           `bson:"duration_seconds,omitempty" json:"duration_seconds,omitempty"`
+	// ReplyToMessageID is set when this message is a reply (WhatsApp-style quote).
+	ReplyToMessageID *bson.ObjectID `bson:"reply_to_message_id,omitempty" json:"reply_to_message_id,omitempty"`
 	// Status is the private-message delivery state. Group receipts live in message_receipts.
 	Status          string         `bson:"status" json:"status"`
 	DeliveredAt     *time.Time     `bson:"delivered_at,omitempty" json:"delivered_at,omitempty"`
 	ReadAt          *time.Time     `bson:"read_at,omitempty" json:"read_at,omitempty"`
+	// DeletedFor lists user IDs who hid this message for themselves only ("delete for me").
+	// The message document stays; other participants keep seeing it until they delete it too.
+	DeletedFor      []bson.ObjectID `bson:"deleted_for,omitempty" json:"deleted_for,omitempty"`
 	CreatedAt       time.Time      `bson:"created_at" json:"created_at"`
 	UpdatedAt       time.Time      `bson:"updated_at" json:"updated_at"`
 }

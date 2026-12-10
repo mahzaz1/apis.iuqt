@@ -458,7 +458,7 @@
                   "value": "application/json"
                 }
               ],
-              "body": "{\n  \"items\": [\n    {\n      \"conversation_id\": \"674b00000000000000000010\",\n      \"type\": \"private\",\n      \"participant\": {\n        \"user_id\": \"674a00000000000000000001\",\n        \"username\": \"alice\",\n        \"display_name\": \"Alice\",\n        \"profile_image\": null,\n        \"online\": true,\n        \"last_seen_at\": null\n      },\n      \"last_message\": {\n        \"message_id\": \"674c00000000000000000020\",\n        \"content\": \"Hello! How are you?\",\n        \"message_type\": \"text\",\n        \"sender_id\": \"674a00000000000000000002\",\n        \"sender\": {\n          \"user_id\": \"674a00000000000000000002\",\n          \"username\": \"bob\",\n          \"display_name\": \"Bob\",\n          \"profile_image\": \"https://res.cloudinary.com/demo/image/upload/bob.jpg\"\n        },\n        \"created_at\": \"2026-11-26T07:10:00Z\"\n      },\n      \"unread_count\": 2,\n      \"can_message\": true\n    },\n    {\n      \"conversation_id\": \"674b00000000000000000011\",\n      \"type\": \"private\",\n      \"participant\": {\n        \"user_id\": \"674a00000000000000000003\",\n        \"username\": null,\n        \"display_name\": null,\n        \"profile_image\": null,\n        \"online\": false,\n        \"last_seen_at\": \"2026-11-26T11:30:00Z\"\n      },\n      \"last_message\": null,\n      \"unread_count\": 0,\n      \"can_message\": false\n    }\n  ],\n  \"limit\": 20,\n  \"offset\": 0,\n  \"total\": 2\n}"
+              "body": "{\n  \"items\": [\n    {\n      \"conversation_id\": \"674b00000000000000000010\",\n      \"type\": \"private\",\n      \"participant\": {\n        \"user_id\": \"674a00000000000000000001\",\n        \"username\": \"alice\",\n        \"display_name\": \"Alice\",\n        \"profile_image\": null,\n        \"online\": true,\n        \"last_seen_at\": null\n      },\n      \"last_message\": {\n        \"message_id\": \"674c00000000000000000020\",\n        \"content\": \"Hello! How are you?\",\n        \"message_type\": \"text\",\n        \"sender_id\": \"674a00000000000000000002\",\n        \"sender\": {\n          \"user_id\": \"674a00000000000000000002\",\n          \"username\": \"bob\",\n          \"display_name\": \"Bob\",\n          \"profile_image\": \"/api/v1/media/public/674a00000000000000000099\"\n        },\n        \"created_at\": \"2026-11-26T07:10:00Z\"\n      },\n      \"unread_count\": 2,\n      \"can_message\": true\n    },\n    {\n      \"conversation_id\": \"674b00000000000000000011\",\n      \"type\": \"private\",\n      \"participant\": {\n        \"user_id\": \"674a00000000000000000003\",\n        \"username\": null,\n        \"display_name\": null,\n        \"profile_image\": null,\n        \"online\": false,\n        \"last_seen_at\": \"2026-11-26T11:30:00Z\"\n      },\n      \"last_message\": null,\n      \"unread_count\": 0,\n      \"can_message\": false\n    }\n  ],\n  \"limit\": 20,\n  \"offset\": 0,\n  \"total\": 2\n}"
             }
           ]
         },
@@ -549,7 +549,7 @@
                   "value": "application/json"
                 }
               ],
-              "body": "{\n  \"items\": [\n    {\n      \"message_id\": \"674c00000000000000000020\",\n      \"conversation_id\": \"674b00000000000000000010\",\n      \"sender_id\": \"674a00000000000000000002\",\n      \"sender\": {\n        \"user_id\": \"674a00000000000000000002\",\n        \"username\": \"bob\",\n        \"display_name\": \"Bob\",\n        \"profile_image\": \"https://res.cloudinary.com/demo/image/upload/bob.jpg\"\n      },\n      \"receiver_id\": \"674a00000000000000000001\",\n      \"message_type\": \"text\",\n      \"content\": \"Hello! How are you?\",\n      \"status\": \"sent\",\n      \"created_at\": \"2026-11-26T07:10:00Z\",\n      \"cursor\": \"opaque\"\n    },\n    {\n      \"message_id\": \"674c00000000000000000021\",\n      \"conversation_id\": \"674b00000000000000000010\",\n      \"sender_id\": \"674a00000000000000000001\",\n      \"sender\": {\n        \"user_id\": \"674a00000000000000000001\",\n        \"username\": \"alice\",\n        \"display_name\": \"Alice\",\n        \"profile_image\": null\n      },\n      \"receiver_id\": \"674a00000000000000000002\",\n      \"message_type\": \"text\",\n      \"content\": \"I am good, thanks!\",\n      \"status\": \"sent\",\n      \"created_at\": \"2026-11-26T07:11:00Z\",\n      \"cursor\": \"opaque\"\n    }\n  ],\n  \"limit\": 20,\n  \"next_cursor\": null,\n  \"has_more\": false,\n  \"can_message\": true,\n  \"online\": false,\n  \"last_seen_at\": \"2026-11-26T11:30:00Z\"\n}"
+              "body": "{\n  \"items\": [\n    {\n      \"message_id\": \"674c00000000000000000020\",\n      \"conversation_id\": \"674b00000000000000000010\",\n      \"sender_id\": \"674a00000000000000000002\",\n      \"sender\": {\n        \"user_id\": \"674a00000000000000000002\",\n        \"username\": \"bob\",\n        \"display_name\": \"Bob\",\n        \"profile_image\": \"/api/v1/media/public/674a00000000000000000099\"\n      },\n      \"receiver_id\": \"674a00000000000000000001\",\n      \"message_type\": \"text\",\n      \"content\": \"Hello! How are you?\",\n      \"status\": \"sent\",\n      \"created_at\": \"2026-11-26T07:10:00Z\",\n      \"cursor\": \"opaque\"\n    },\n    {\n      \"message_id\": \"674c00000000000000000021\",\n      \"conversation_id\": \"674b00000000000000000010\",\n      \"sender_id\": \"674a00000000000000000001\",\n      \"sender\": {\n        \"user_id\": \"674a00000000000000000001\",\n        \"username\": \"alice\",\n        \"display_name\": \"Alice\",\n        \"profile_image\": null\n      },\n      \"receiver_id\": \"674a00000000000000000002\",\n      \"message_type\": \"text\",\n      \"content\": \"I am good, thanks!\",\n      \"status\": \"sent\",\n      \"created_at\": \"2026-11-26T07:11:00Z\",\n      \"cursor\": \"opaque\"\n    }\n  ],\n  \"limit\": 20,\n  \"next_cursor\": null,\n  \"has_more\": false,\n  \"can_message\": true,\n  \"online\": false,\n  \"last_seen_at\": \"2026-11-26T11:30:00Z\"\n}"
             }
           ]
         },
@@ -710,6 +710,63 @@
                 }
               ],
               "body": "{\n  \"conversation_id\": \"674b00000000000000000010\",\n  \"message_ids\": [\n    \"674c00000000000000000020\",\n    \"674c00000000000000000021\"\n  ],\n  \"read_at\": \"2026-11-26T09:05:00Z\",\n  \"unread_count\": 1\n}"
+            }
+          ]
+        },
+        {
+          "name": "Delete Messages For Me",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message_ids\": [\n    \"674c00000000000000000020\",\n    \"674c00000000000000000021\"\n  ]\n}"
+            },
+            "url": "http://127.0.0.1:8080/api/v1/chat/conversations/674b00000000000000000010/messages/delete",
+            "description": "Delete for me only. Hides messages for the authenticated user in private or group chat. Other participants keep seeing them. Pass one or many message_ids (max 100)."
+          },
+          "response": [
+            {
+              "name": "OK",
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"conversation_id\": \"674b00000000000000000010\",\n  \"message_ids\": [\n    \"674c00000000000000000020\",\n    \"674c00000000000000000021\"\n  ],\n  \"deleted_at\": \"2026-12-10T07:00:00Z\",\n  \"user_id\": \"674a00000000000000000001\"\n}"
+            }
+          ]
+        },
+        {
+          "name": "Delete Conversation For Me",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "http://127.0.0.1:8080/api/v1/chat/conversations/674b00000000000000000010",
+            "description": "Delete chat for me only. Hides the conversation from the authenticated user's inbox and clears existing messages for them. Other participants keep the chat. A later new message un-hides it."
+          },
+          "response": [
+            {
+              "name": "OK",
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"conversation_id\": \"674b00000000000000000010\",\n  \"deleted_at\": \"2026-12-10T07:15:00Z\",\n  \"user_id\": \"674a00000000000000000001\"\n}"
             }
           ]
         }

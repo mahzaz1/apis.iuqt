@@ -16,6 +16,10 @@ const (
 	EventMessageNew       = "message.new"
 	EventMessageDelivered = "message.delivered"
 	EventMessageRead      = "message.read"
+	// EventMessageDeleted is pushed only to the deleting user's devices (delete-for-me).
+	EventMessageDeleted   = "message.deleted"
+	// EventConversationDeleted is pushed only to the user who hid/deleted a chat for themselves.
+	EventConversationDeleted = "conversation.deleted"
 	EventPresenceUpdate   = "presence.update"
 	EventGroupUpdated       = "group.updated"
 	EventGroupMemberAdded   = "group.member_added"
@@ -81,27 +85,31 @@ type Envelope struct {
 
 // MessageSendData is the client payload for message.send.
 type MessageSendData struct {
-	ConversationID string `json:"conversation_id"`
-	Content        string `json:"content"`
+	ConversationID   string `json:"conversation_id"`
+	Content          string `json:"content"`
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
 
 // MessageSendImageData is the client payload for message.send_image.
 type MessageSendImageData struct {
-	ConversationID string `json:"conversation_id"`
-	MediaID        string `json:"media_id"`
+	ConversationID   string `json:"conversation_id"`
+	MediaID          string `json:"media_id"`
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
 
 // MessageSendVideoData is the client payload for message.send_video.
 type MessageSendVideoData struct {
-	ConversationID string `json:"conversation_id"`
-	MediaID        string `json:"media_id"`
+	ConversationID   string `json:"conversation_id"`
+	MediaID          string `json:"media_id"`
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
 
 // MessageSendAudioData is the client payload for message.send_audio.
 type MessageSendAudioData struct {
-	ConversationID  string `json:"conversation_id"`
-	MediaID         string `json:"media_id"`
-	DurationSeconds *int   `json:"duration_seconds,omitempty"`
+	ConversationID   string `json:"conversation_id"`
+	MediaID          string `json:"media_id"`
+	DurationSeconds  *int   `json:"duration_seconds,omitempty"`
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
 
 // MessageReadData is the client payload for message.read.

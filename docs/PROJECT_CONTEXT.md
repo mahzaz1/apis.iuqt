@@ -20,7 +20,7 @@ The existing architecture document in `docs/reference/architecture-document-en.m
 - Inter-region Messaging: NATS JetStream
 - Real-time Communication: WebSocket
 - Voice, Video and Live Streaming: LiveKit
-- Media Storage and Delivery: Cloudinary
+- Media Storage and Delivery: Local authenticated media storage
 - Deployment: Compiled Go binary programs
 
 ## 3. Regional Architecture
@@ -120,13 +120,12 @@ Authentication rules:
 
 ### 4.6 Resource Server
 
-- Image uploads through Cloudinary.
-- Video uploads through Cloudinary.
+- Image uploads via local authenticated media storage.
+- Video uploads via local authenticated media storage.
 - File management.
-- Store Cloudinary asset IDs and URLs in MongoDB.
-- Generate secure upload signatures when required.
+- Store media IDs and metadata in MongoDB.
 - Manage media access and deletion.
-- Retrieve media using Cloudinary URLs.
+- Retrieve media through authenticated/public media endpoints.
 
 ## 5. Authentication, Registration and Regional Assignment
 
@@ -246,8 +245,7 @@ Database design should cover:
 - Live rooms.
 - Media metadata.
 - Cross-region synchronization records.
-- Cloudinary asset IDs and media URLs.
-- Media metadata and ownership information.
+- Media IDs, metadata, and ownership information.
 
 Redis will be used for caching, presence and temporary data.
 Distributed WebSocket presence uses namespaced Redis keys with per-connection TTL
@@ -465,7 +463,7 @@ The goal is to rebuild IUQT from scratch while preserving the intended architect
 - Global identity routing directory storage and implementation.
 - SMS provider selection and configuration for production OTP.
 - Payment and credit business rules.
-- Cloudinary deployment, account configuration, and media delivery details.
+- Media storage scaling and CDN/delivery strategy (if needed later).
 - Final separation of backend services and deployment processes.
 - Flutter API integration details.
 

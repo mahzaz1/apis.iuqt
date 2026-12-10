@@ -88,7 +88,7 @@ func TestToPublicUserResponseOmitsPrivateFields(t *testing.T) {
 		Email:        "secret@example.com",
 		Username:     "ahzaz",
 		DisplayName:  "Ahzaz",
-		ProfileImage: "https://res.cloudinary.com/demo/image/upload/sample.jpg",
+		ProfileImage: "/api/v1/media/public/674a00000000000000000099",
 		Address:      "Karachi",
 		Gender:       "male",
 	}

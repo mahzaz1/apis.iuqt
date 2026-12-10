@@ -32,16 +32,22 @@ type createConversationBody struct {
 }
 
 type sendMessageBody struct {
-	Content string `json:"content"`
+	Content          string `json:"content"`
+	ReplyToMessageID string `json:"reply_to_message_id"`
 }
 
 type sendMediaMessageBody struct {
-	MediaID         string `json:"media_id"`
-	Type            string `json:"type"`
-	DurationSeconds *int   `json:"duration_seconds"`
+	MediaID          string `json:"media_id"`
+	Type             string `json:"type"`
+	DurationSeconds  *int   `json:"duration_seconds"`
+	ReplyToMessageID string `json:"reply_to_message_id"`
 }
 
 type markReadBody struct {
+	MessageIDs []string `json:"message_ids"`
+}
+
+type deleteMessagesBody struct {
 	MessageIDs []string `json:"message_ids"`
 }
 
@@ -77,9 +83,13 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/pin", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.PinConversation)))
 	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}/pin", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.UnpinConversation)))
 	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/messages", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListMessages)))
+	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/messages/search", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SearchMessages)))
+	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/messages/around/{message_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListMessagesAround)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMessage)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/media", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMediaMessage)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/read", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.MarkRead)))
+	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/delete", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.DeleteMessages)))
+	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.DeleteConversation)))
 	mux.Handle("GET /api/v1/chat/unread-count", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetUnreadCount)))
 
 	mux.Handle("POST /api/v1/chat/groups", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.CreateGroup)))
@@ -219,6 +229,7 @@ func (h *Handler) CreateOrGetConversation(w http.ResponseWriter, r *http.Request
 }
 
 // ListMessages returns paginated message history for a conversation.
+// Query: limit, cursor, direction=after|before|latest
 func (h *Handler) ListMessages(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.UserIDFromContext(r.Context())
 	if !ok {
@@ -232,6 +243,53 @@ func (h *Handler) ListMessages(w http.ResponseWriter, r *http.Request) {
 		ConversationID: r.PathValue("conversation_id"),
 		LimitRaw:       query.Get("limit"),
 		CursorRaw:      query.Get("cursor"),
+		DirectionRaw:   query.Get("direction"),
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// SearchMessages finds text messages in a conversation (WhatsApp-style in-chat search).
+func (h *Handler) SearchMessages(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	query := r.URL.Query()
+	result, err := h.service.SearchMessages(r.Context(), service.SearchMessagesInput{
+		UserID:         userID,
+		ConversationID: r.PathValue("conversation_id"),
+		QueryRaw:       query.Get("q"),
+		LimitRaw:       query.Get("limit"),
+		CursorRaw:      query.Get("cursor"),
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// ListMessagesAround returns a small window around a message for search jump.
+func (h *Handler) ListMessagesAround(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	query := r.URL.Query()
+	result, err := h.service.ListMessagesAround(r.Context(), service.ListMessagesAroundInput{
+		UserID:         userID,
+		ConversationID: r.PathValue("conversation_id"),
+		MessageID:      r.PathValue("message_id"),
+		BeforeRaw:      query.Get("before"),
+		AfterRaw:       query.Get("after"),
 	})
 	if err != nil {
 		writeServiceError(w, err)
@@ -255,9 +313,10 @@ func (h *Handler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := h.service.SendTextMessage(r.Context(), service.SendTextInput{
-		SenderID:       senderID,
-		ConversationID: r.PathValue("conversation_id"),
-		Content:        req.Content,
+		SenderID:         senderID,
+		ConversationID:   r.PathValue("conversation_id"),
+		Content:          req.Content,
+		ReplyToMessageID: req.ReplyToMessageID,
 	})
 	if err != nil {
 		writeServiceError(w, err)
@@ -282,11 +341,12 @@ func (h *Handler) SendMediaMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := h.service.SendMediaMessage(r.Context(), service.SendMediaInput{
-		SenderID:        senderID,
-		ConversationID:  r.PathValue("conversation_id"),
-		MediaID:         req.MediaID,
-		Type:            req.Type,
-		DurationSeconds: req.DurationSeconds,
+		SenderID:         senderID,
+		ConversationID:   r.PathValue("conversation_id"),
+		MediaID:          req.MediaID,
+		Type:             req.Type,
+		DurationSeconds:  req.DurationSeconds,
+		ReplyToMessageID: req.ReplyToMessageID,
 	})
 	if err != nil {
 		writeServiceError(w, err)
@@ -321,6 +381,52 @@ func (h *Handler) MarkRead(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.notifyReadReceipt(result)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// DeleteMessages hides one or more messages for the authenticated user only (delete for me).
+func (h *Handler) DeleteMessages(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req deleteMessagesBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	result, err := h.service.DeleteMessagesForMe(r.Context(), service.DeleteMessagesInput{
+		UserID:         userID,
+		ConversationID: r.PathValue("conversation_id"),
+		MessageIDs:     req.MessageIDs,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	h.notifyMessageDeleted(result)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// DeleteConversation hides a conversation for the authenticated user only (delete chat for me).
+func (h *Handler) DeleteConversation(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	result, err := h.service.DeleteConversationForMe(r.Context(), userID, r.PathValue("conversation_id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	h.notifyConversationDeleted(result)
 	utils.JSON(w, http.StatusOK, result)
 }
 
@@ -519,6 +625,49 @@ func (h *Handler) SetGroupMemberRole(w http.ResponseWriter, r *http.Request) {
 	}
 	h.notifyGroupEvent(appws.EventGroupUpdated, result, nil)
 	utils.JSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) notifyMessageDeleted(result *service.DeleteMessagesResult) {
+	if h.hub == nil || result == nil || len(result.MessageIDs) == 0 {
+		return
+	}
+	env, err := appws.NewDataEnvelope(appws.EventMessageDeleted, map[string]any{
+		"conversation_id": result.ConversationID,
+		"message_ids":     result.MessageIDs,
+		"deleted_at":      result.DeletedAt,
+		"user_id":         result.UserID,
+	})
+	if err != nil {
+		return
+	}
+	payload, err := appws.EncodeEnvelope(env)
+	if err != nil {
+		return
+	}
+	if oid, err := bson.ObjectIDFromHex(result.UserID); err == nil {
+		_ = h.hub.SendToUser(oid, payload)
+	}
+}
+
+func (h *Handler) notifyConversationDeleted(result *service.DeleteConversationResult) {
+	if h.hub == nil || result == nil {
+		return
+	}
+	env, err := appws.NewDataEnvelope(appws.EventConversationDeleted, map[string]any{
+		"conversation_id": result.ConversationID,
+		"deleted_at":      result.DeletedAt,
+		"user_id":         result.UserID,
+	})
+	if err != nil {
+		return
+	}
+	payload, err := appws.EncodeEnvelope(env)
+	if err != nil {
+		return
+	}
+	if oid, err := bson.ObjectIDFromHex(result.UserID); err == nil {
+		_ = h.hub.SendToUser(oid, payload)
+	}
 }
 
 func (h *Handler) notifyReadReceipt(result *service.ReadReceipt) {

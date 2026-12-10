@@ -268,9 +268,10 @@ func (c *Client) handleMessageSend(raw []byte) {
 	}
 
 	msg, err := c.chat.SendTextMessage(context.Background(), service.SendTextInput{
-		SenderID:       c.UserID,
-		ConversationID: data.ConversationID,
-		Content:        data.Content,
+		SenderID:         c.UserID,
+		ConversationID:   data.ConversationID,
+		Content:          data.Content,
+		ReplyToMessageID: data.ReplyToMessageID,
 	})
 	if err != nil {
 		c.sendError(mapServiceErrorCode(err), err.Error())
@@ -288,10 +289,11 @@ func (c *Client) handleMessageSendImage(raw []byte) {
 	}
 
 	msg, err := c.chat.SendImageMessage(context.Background(), service.SendImageInput{
-		SenderID:       c.UserID,
-		ConversationID: data.ConversationID,
-		MediaID:        data.MediaID,
-		Type:           "image",
+		SenderID:         c.UserID,
+		ConversationID:   data.ConversationID,
+		MediaID:          data.MediaID,
+		Type:             "image",
+		ReplyToMessageID: data.ReplyToMessageID,
 	})
 	if err != nil {
 		c.sendError(mapServiceErrorCode(err), err.Error())
@@ -309,10 +311,11 @@ func (c *Client) handleMessageSendVideo(raw []byte) {
 	}
 
 	msg, err := c.chat.SendVideoMessage(context.Background(), service.SendVideoInput{
-		SenderID:       c.UserID,
-		ConversationID: data.ConversationID,
-		MediaID:        data.MediaID,
-		Type:           "video",
+		SenderID:         c.UserID,
+		ConversationID:   data.ConversationID,
+		MediaID:          data.MediaID,
+		Type:             "video",
+		ReplyToMessageID: data.ReplyToMessageID,
 	})
 	if err != nil {
 		c.sendError(mapServiceErrorCode(err), err.Error())
@@ -330,11 +333,12 @@ func (c *Client) handleMessageSendAudio(raw []byte) {
 	}
 
 	msg, err := c.chat.SendAudioMessage(context.Background(), service.SendAudioInput{
-		SenderID:        c.UserID,
-		ConversationID:  data.ConversationID,
-		MediaID:         data.MediaID,
-		Type:            "audio",
-		DurationSeconds: data.DurationSeconds,
+		SenderID:         c.UserID,
+		ConversationID:   data.ConversationID,
+		MediaID:          data.MediaID,
+		Type:             "audio",
+		DurationSeconds:  data.DurationSeconds,
+		ReplyToMessageID: data.ReplyToMessageID,
 	})
 	if err != nil {
 		c.sendError(mapServiceErrorCode(err), err.Error())

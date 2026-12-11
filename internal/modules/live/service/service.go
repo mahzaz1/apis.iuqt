@@ -27,17 +27,17 @@ const (
 )
 
 var (
-	ErrInvalidInput      = errors.New("invalid input")
-	ErrUserNotFound      = errors.New("user not found")
-	ErrNotFriends        = errors.New("users are not friends")
-	ErrSelfCall          = errors.New("cannot call yourself")
-	ErrCallNotFound      = errors.New("call not found")
-	ErrForbidden         = errors.New("forbidden")
-	ErrConflict          = errors.New("call state conflict")
-	ErrBusy              = errors.New("user is busy")
-	ErrLiveKitUnavailable = errors.New("livekit is unavailable")
+	ErrInvalidInput         = errors.New("invalid input")
+	ErrUserNotFound         = errors.New("user not found")
+	ErrNotFriends           = errors.New("users are not friends")
+	ErrSelfCall             = errors.New("cannot call yourself")
+	ErrCallNotFound         = errors.New("call not found")
+	ErrForbidden            = errors.New("forbidden")
+	ErrConflict             = errors.New("call state conflict")
+	ErrBusy                 = errors.New("user is busy")
+	ErrLiveKitUnavailable   = errors.New("livekit is unavailable")
 	ErrConversationNotFound = errors.New("conversation not found")
-	ErrNotGroupMember    = errors.New("not an active group member")
+	ErrNotGroupMember       = errors.New("not an active group member")
 )
 
 // FriendshipChecker reports friendship.
@@ -335,7 +335,7 @@ func (s *Service) StartPrivateCall(ctx context.Context, in StartPrivateInput) (*
 
 	s.emit(call, appws.EventCallRinging, []bson.ObjectID{in.CallerID}, callPayload(call, caller))
 	s.emit(call, appws.EventCallIncoming, []bson.ObjectID{calleeID}, incomingPayload(call, caller))
-	_ = s.push.SendToUsers(ctx, []bson.ObjectID{calleeID}, notify.PushPayload{
+	s.pushAsync([]bson.ObjectID{calleeID}, notify.PushPayload{
 		Type: "incoming_call", CallID: call.ID.Hex(), MediaMode: mediaMode, CallType: model.CallTypePrivate,
 		CallerID: caller.ID.Hex(), CallerName: displayOf(caller), RingingExpiresAt: call.RingingExpiresAt.Format(time.RFC3339),
 	})
@@ -443,7 +443,7 @@ func (s *Service) StartGroupCall(ctx context.Context, in StartGroupInput) (*Call
 	s.emit(call, appws.EventCallStarted, []bson.ObjectID{in.ActorID}, callPayload(call, actor))
 	if len(inviteNotify) > 0 {
 		s.emit(call, appws.EventCallIncoming, inviteNotify, incomingPayload(call, actor))
-		_ = s.push.SendToUsers(ctx, inviteNotify, notify.PushPayload{
+		s.pushAsync(inviteNotify, notify.PushPayload{
 			Type: "incoming_call", CallID: call.ID.Hex(), MediaMode: mediaMode, CallType: model.CallTypeGroup,
 			CallerID: actor.ID.Hex(), CallerName: displayOf(actor), ConversationID: convID.Hex(),
 			RingingExpiresAt: call.RingingExpiresAt.Format(time.RFC3339),
@@ -592,10 +592,10 @@ func (s *Service) AddParticipants(ctx context.Context, in AddParticipantsInput) 
 
 	joinedIDs := joinedParticipantIDs(updated)
 	s.emit(updated, appws.EventCallUpdated, participantIDs(updated), map[string]any{
-		"call_id":             updated.ID.Hex(),
-		"call":                s.toCallResponse(ctx, updated),
-		"converted":           false,
-		"pending_conference":  wasPrivate && updated.Type == model.CallTypePrivate,
+		"call_id":            updated.ID.Hex(),
+		"call":               s.toCallResponse(ctx, updated),
+		"converted":          false,
+		"pending_conference": wasPrivate && updated.Type == model.CallTypePrivate,
 	})
 	if len(invitedUsers) > 0 {
 		s.emit(updated, appws.EventCallParticipantInvited, joinedIDs, map[string]any{
@@ -615,7 +615,7 @@ func (s *Service) AddParticipants(ctx context.Context, in AddParticipantsInput) 
 		if updated.ConversationID != nil {
 			push.ConversationID = updated.ConversationID.Hex()
 		}
-		_ = s.push.SendToUsers(ctx, inviteNotify, push)
+		s.pushAsync(inviteNotify, push)
 	}
 	return s.toCallResponse(ctx, updated), nil
 }
@@ -763,7 +763,7 @@ func (s *Service) DeclineCall(ctx context.Context, actorID bson.ObjectID, callID
 		s.emit(updated, appws.EventCallDeclined, participantIDs(updated), callPayload(updated, nil))
 		s.emit(updated, appws.EventCallEnded, participantIDs(updated), callPayload(updated, nil))
 		s.cleanupRoom(ctx, updated)
-		_ = s.push.SendToUsers(ctx, []bson.ObjectID{updated.CreatedBy}, notify.PushPayload{Type: "call_ended", CallID: updated.ID.Hex()})
+		s.pushAsync([]bson.ObjectID{updated.CreatedBy}, notify.PushPayload{Type: "call_ended", CallID: updated.ID.Hex()})
 	} else {
 		s.emit(updated, appws.EventCallParticipantDeclined, otherParticipantIDs(updated, actorID), map[string]any{
 			"call_id": updated.ID.Hex(),
@@ -817,7 +817,7 @@ func (s *Service) CancelCall(ctx context.Context, actorID bson.ObjectID, callID 
 	s.emit(updated, appws.EventCallCancelled, participantIDs(updated), callPayload(updated, nil))
 	s.emit(updated, appws.EventCallEnded, participantIDs(updated), callPayload(updated, nil))
 	s.cleanupRoom(ctx, updated)
-	_ = s.push.SendToUsers(ctx, participantIDs(updated), notify.PushPayload{Type: "call_cancelled", CallID: updated.ID.Hex()})
+	s.pushAsync(participantIDs(updated), notify.PushPayload{Type: "call_cancelled", CallID: updated.ID.Hex()})
 	return s.toCallResponse(ctx, updated), nil
 }
 
@@ -885,7 +885,7 @@ func (s *Service) LeaveCall(ctx context.Context, actorID bson.ObjectID, callID s
 	if endAll {
 		s.emit(updated, appws.EventCallEnded, participantIDs(updated), callPayload(updated, nil))
 		s.cleanupRoom(ctx, updated)
-		_ = s.push.SendToUsers(ctx, participantIDs(updated), notify.PushPayload{Type: "call_ended", CallID: updated.ID.Hex()})
+		s.pushAsync(participantIDs(updated), notify.PushPayload{Type: "call_ended", CallID: updated.ID.Hex()})
 	}
 	return s.toCallResponse(ctx, updated), nil
 }
@@ -943,7 +943,7 @@ func (s *Service) EndCall(ctx context.Context, actorID bson.ObjectID, callID str
 	}
 	s.emit(updated, appws.EventCallEnded, participantIDs(updated), callPayload(updated, nil))
 	s.cleanupRoom(ctx, updated)
-	_ = s.push.SendToUsers(ctx, participantIDs(updated), notify.PushPayload{Type: "call_ended", CallID: updated.ID.Hex()})
+	s.pushAsync(participantIDs(updated), notify.PushPayload{Type: "call_ended", CallID: updated.ID.Hex()})
 	return s.toCallResponse(ctx, updated), nil
 }
 
@@ -1142,7 +1142,7 @@ func (s *Service) SweepMissedCalls(ctx context.Context) (int, error) {
 			}
 		}
 		s.emit(updated, appws.EventCallMissed, append(missedUsers, updated.CreatedBy), callPayload(updated, nil))
-		_ = s.push.SendToUsers(ctx, append(missedUsers, updated.CreatedBy), notify.PushPayload{Type: "call_missed", CallID: updated.ID.Hex()})
+		s.pushAsync(append(missedUsers, updated.CreatedBy), notify.PushPayload{Type: "call_missed", CallID: updated.ID.Hex()})
 		if endedWhole {
 			s.emit(updated, appws.EventCallEnded, participantIDs(updated), callPayload(updated, nil))
 			s.cleanupRoom(ctx, updated)
@@ -1268,27 +1268,42 @@ func (s *Service) actionWithToken(ctx context.Context, call *model.Call, actorID
 	if s.media == nil {
 		return nil, ErrLiveKitUnavailable
 	}
-	user, _ := s.users.FindByID(ctx, actorID)
-	name := actorID.Hex()
-	if user != nil {
-		name = displayOf(user)
+
+	// Mint the LiveKit JWT in parallel with call profile enrichment so accept/join
+	// HTTP latency is dominated by the slower of the two, not their sum.
+	type mintResult struct {
+		token string
+		err   error
 	}
-	token, err := s.media.MintToken(livekit.TokenParams{
-		Identity:   actorID.Hex(),
-		Name:       name,
-		RoomName:   call.LiveKitRoomName,
-		CanPublish: true,
-		CanVideo:   call.MediaMode == model.MediaModeVideo,
-		TTL:        s.tokenTTL,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrLiveKitUnavailable, err)
+	mintCh := make(chan mintResult, 1)
+	go func() {
+		name := actorID.Hex()
+		if s.users != nil {
+			if user, err := s.users.FindByID(ctx, actorID); err == nil && user != nil {
+				name = displayOf(user)
+			}
+		}
+		token, err := s.media.MintToken(livekit.TokenParams{
+			Identity:   actorID.Hex(),
+			Name:       name,
+			RoomName:   call.LiveKitRoomName,
+			CanPublish: true,
+			CanVideo:   call.MediaMode == model.MediaModeVideo,
+			TTL:        s.tokenTTL,
+		})
+		mintCh <- mintResult{token: token, err: err}
+	}()
+
+	callResp := s.toCallResponse(ctx, call)
+	minted := <-mintCh
+	if minted.err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrLiveKitUnavailable, minted.err)
 	}
 	return &CallActionResponse{
-		Call: s.toCallResponse(ctx, call),
+		Call: callResp,
 		LiveKit: &LiveKitInfo{
 			URL:      s.media.URL(),
-			Token:    token,
+			Token:    minted.token,
 			RoomName: call.LiveKitRoomName,
 		},
 	}, nil
@@ -1306,6 +1321,20 @@ func (s *Service) emit(call *model.Call, eventType string, userIDs []bson.Object
 		return
 	}
 	s.ws.NotifyUsers(userIDs, eventType, data)
+}
+
+// pushAsync delivers FCM off the call critical path so token/WS responses are
+// never blocked by Firebase or device-token Mongo lookups (often 100ms–seconds).
+func (s *Service) pushAsync(userIDs []bson.ObjectID, payload notify.PushPayload) {
+	if s == nil || s.push == nil || len(userIDs) == 0 {
+		return
+	}
+	ids := append([]bson.ObjectID(nil), userIDs...)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = s.push.SendToUsers(ctx, ids, payload)
+	}()
 }
 
 func (s *Service) toCallResponse(ctx context.Context, call *model.Call) *CallResponse {

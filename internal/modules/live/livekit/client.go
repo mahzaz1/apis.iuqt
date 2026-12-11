@@ -61,7 +61,15 @@ func (c *Client) URL() string {
 	return c.cfg.URL
 }
 
-// CreateRoom ensures a LiveKit room exists.
+// Interactive call playout delay (ms). Explicit low max turns on LiveKit's
+// playout-delay path so subscribers don't fall back to large platform jitter
+// buffers (often 200–400ms+), which Flutter reports as heavy video lag.
+const (
+	callMinPlayoutDelayMs = uint32(0)
+	callMaxPlayoutDelayMs = uint32(50) // keep under ~0.1s for conversational A/V
+)
+
+// CreateRoom ensures a LiveKit room exists with low-latency media settings.
 func (c *Client) CreateRoom(ctx context.Context, roomName string) error {
 	if c == nil || c.roomClient == nil {
 		return fmt.Errorf("livekit client is not configured")
@@ -70,6 +78,10 @@ func (c *Client) CreateRoom(ctx context.Context, roomName string) error {
 		Name:             roomName,
 		EmptyTimeout:     60 * 5,
 		DepartureTimeout: 20,
+		MinPlayoutDelay:  callMinPlayoutDelayMs,
+		MaxPlayoutDelay:  callMaxPlayoutDelayMs,
+		// SyncStreams adds latency when used with larger playout windows; keep off.
+		SyncStreams: false,
 	})
 	if err != nil {
 		return fmt.Errorf("create livekit room: %w", err)
@@ -127,10 +139,20 @@ func (c *Client) MintToken(params TokenParams) (string, error) {
 		// Voice-only: allow microphone (and screenshare data if needed later).
 		grant.CanPublishSources = []string{"microphone"}
 	}
+	// RoomConfiguration applies only when the room is first created via join.
+	// CreateRoom already sets the same delays; this keeps auto-create paths consistent.
 	at.SetVideoGrant(grant).
 		SetIdentity(params.Identity).
 		SetName(params.Name).
-		SetValidFor(ttl)
+		SetValidFor(ttl).
+		SetRoomConfig(&livekit.RoomConfiguration{
+			Name:             params.RoomName,
+			EmptyTimeout:     60 * 5,
+			DepartureTimeout: 20,
+			MinPlayoutDelay:  callMinPlayoutDelayMs,
+			MaxPlayoutDelay:  callMaxPlayoutDelayMs,
+			SyncStreams:      false,
+		})
 	token, err := at.ToJWT()
 	if err != nil {
 		return "", fmt.Errorf("mint livekit token: %w", err)

@@ -128,7 +128,7 @@ func TestSearchMessagesMatchesAndSkipsDeleted(t *testing.T) {
 		},
 		messages: []model.Message{keep, deleted, image},
 	}
-	svc := New(store, nil, nil, nil)
+	svc := New(store, nil, nil, nil, nil)
 
 	got, err := svc.SearchMessages(t.Context(), SearchMessagesInput{
 		UserID:         viewer,
@@ -153,7 +153,7 @@ func TestSearchMessagesMatchesAndSkipsDeleted(t *testing.T) {
 func TestSearchMessagesRejectsInvalidConversation(t *testing.T) {
 	t.Parallel()
 
-	svc := New(&searchChatStore{}, nil, nil, nil)
+	svc := New(&searchChatStore{}, nil, nil, nil, nil)
 	_, err := svc.SearchMessages(t.Context(), SearchMessagesInput{
 		UserID:         bson.NewObjectID(),
 		ConversationID: "bad",
@@ -178,7 +178,7 @@ func TestSearchMessagesForbiddenForStranger(t *testing.T) {
 			},
 		},
 	}
-	svc := New(store, nil, nil, nil)
+	svc := New(store, nil, nil, nil, nil)
 	_, err := svc.SearchMessages(t.Context(), SearchMessagesInput{
 		UserID:         viewer,
 		ConversationID: conversationID.Hex(),

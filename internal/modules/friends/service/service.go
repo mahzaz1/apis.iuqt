@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	authmodel "apis.iuqt/internal/modules/auth/model"
 	authrepo "apis.iuqt/internal/modules/auth/repository"
@@ -41,6 +43,14 @@ var (
 	ErrNotPending = errors.New("friend request is not pending")
 	// ErrForbidden is returned when the caller cannot perform the action.
 	ErrForbidden = errors.New("forbidden")
+	// ErrBlocked is returned when an action is not allowed because of a block.
+	ErrBlocked = errors.New("user is blocked")
+	// ErrAlreadyBlocked is returned when the target is already blocked by the actor.
+	ErrAlreadyBlocked = errors.New("user already blocked")
+	// ErrBlockNotFound is returned when the actor has not blocked the target.
+	ErrBlockNotFound = errors.New("block not found")
+	// ErrSelfBlock is returned when a user tries to block themselves.
+	ErrSelfBlock = errors.New("cannot block yourself")
 )
 
 // IncomingRequestError carries the existing reverse pending request ID.
@@ -102,8 +112,15 @@ type FriendItem struct {
 	ID           string    `json:"id"`
 	Username     *string   `json:"username"`
 	DisplayName  *string   `json:"display_name"`
+	Nickname     *string   `json:"nickname,omitempty"`
 	ProfileImage *string   `json:"profile_image"`
 	FriendsSince time.Time `json:"friends_since"`
+}
+
+// NicknameResponse is returned after setting a contact nickname.
+type NicknameResponse struct {
+	UserID   string  `json:"user_id"`
+	Nickname *string `json:"nickname"`
 }
 
 // FriendsListResponse is a paginated friends list.
@@ -114,11 +131,29 @@ type FriendsListResponse struct {
 	Total  int64        `json:"total"`
 }
 
+// BlockedItem is a user the authenticated user has blocked.
+type BlockedItem struct {
+	ID           string    `json:"id"`
+	Username     *string   `json:"username"`
+	DisplayName  *string   `json:"display_name"`
+	ProfileImage *string   `json:"profile_image"`
+	BlockedAt    time.Time `json:"blocked_at"`
+}
+
+// BlockedListResponse is a paginated blocked-users list.
+type BlockedListResponse struct {
+	Items  []BlockedItem `json:"items"`
+	Limit  int64         `json:"limit"`
+	Offset int64         `json:"offset"`
+	Total  int64         `json:"total"`
+}
+
 // FriendshipStatusResponse describes the relationship with another user.
 type FriendshipStatusResponse struct {
 	UserID    string  `json:"user_id"`
 	Status    string  `json:"status"`
 	RequestID *string `json:"request_id,omitempty"`
+	Nickname  *string `json:"nickname,omitempty"`
 }
 
 // SendRequestInput is the authenticated send-friend-request command.
@@ -148,6 +183,14 @@ func (s *Service) SendRequest(ctx context.Context, in SendRequestInput) (*Friend
 	}
 	if receiver == nil {
 		return nil, ErrUserNotFound
+	}
+
+	blocked, err := s.friends.IsBlockedEitherWay(ctx, in.SenderID, receiverID)
+	if err != nil {
+		return nil, err
+	}
+	if blocked {
+		return nil, ErrBlocked
 	}
 
 	friends, err := s.friends.AreFriends(ctx, in.SenderID, receiverID)
@@ -258,6 +301,21 @@ func (s *Service) AcceptRequest(ctx context.Context, actorID bson.ObjectID, requ
 		return nil, err
 	}
 
+	existing, err := s.friends.FindByID(ctx, oid)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		return nil, ErrRequestNotFound
+	}
+	blocked, err := s.friends.IsBlockedEitherWay(ctx, existing.SenderID, existing.ReceiverID)
+	if err != nil {
+		return nil, err
+	}
+	if blocked {
+		return nil, ErrBlocked
+	}
+
 	accepted, _, err := s.friends.AcceptRequest(ctx, oid, actorID)
 	if err != nil {
 		return nil, mapRepoError(err)
@@ -313,6 +371,10 @@ func (s *Service) ListFriends(ctx context.Context, userID bson.ObjectID, limitRa
 	if err != nil {
 		return nil, err
 	}
+	nickByID, err := s.friends.NicknamesAmong(ctx, userID, friendIDs)
+	if err != nil {
+		return nil, err
+	}
 
 	items := make([]FriendItem, 0, len(friendships))
 	for _, fs := range friendships {
@@ -325,6 +387,9 @@ func (s *Service) ListFriends(ctx context.Context, userID bson.ObjectID, limitRa
 			item.Username = optionalString(user.Username)
 			item.DisplayName = optionalString(user.DisplayName)
 			item.ProfileImage = optionalString(user.ProfileImage)
+		}
+		if nick := nickByID[friendID.Hex()]; nick != "" {
+			item.Nickname = optionalString(nick)
 		}
 		items = append(items, item)
 	}
@@ -353,6 +418,143 @@ func (s *Service) RemoveFriend(ctx context.Context, actorID bson.ObjectID, other
 	return nil
 }
 
+// BlockUser blocks the target user, unfriends them, and cancels pending requests.
+func (s *Service) BlockUser(ctx context.Context, actorID bson.ObjectID, targetUserIDRaw string) (*BlockedItem, error) {
+	targetID, err := parseObjectID(targetUserIDRaw, "user_id")
+	if err != nil {
+		return nil, err
+	}
+	if targetID == actorID {
+		return nil, ErrSelfBlock
+	}
+
+	target, err := s.users.FindByID(ctx, targetID)
+	if err != nil {
+		return nil, err
+	}
+	if target == nil {
+		return nil, ErrUserNotFound
+	}
+
+	block, err := s.friends.BlockUser(ctx, actorID, targetID)
+	if err != nil {
+		return nil, mapRepoError(err)
+	}
+
+	return &BlockedItem{
+		ID:           targetID.Hex(),
+		Username:     optionalString(target.Username),
+		DisplayName:  optionalString(target.DisplayName),
+		ProfileImage: optionalString(target.ProfileImage),
+		BlockedAt:    block.CreatedAt,
+	}, nil
+}
+
+// SetContactNickname sets or clears the actor's private nickname for another user.
+// Empty nickname clears. Nickname is visible only to the actor.
+func (s *Service) SetContactNickname(ctx context.Context, actorID bson.ObjectID, targetUserIDRaw, nicknameRaw string) (*NicknameResponse, error) {
+	targetID, err := parseObjectID(targetUserIDRaw, "user_id")
+	if err != nil {
+		return nil, err
+	}
+	if targetID == actorID {
+		return nil, fmt.Errorf("%w: cannot nickname yourself", ErrInvalidInput)
+	}
+
+	target, err := s.users.FindByID(ctx, targetID)
+	if err != nil {
+		return nil, err
+	}
+	if target == nil {
+		return nil, ErrUserNotFound
+	}
+
+	nickname, err := normalizeContactNickname(nicknameRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	if nickname == "" {
+		if err := s.friends.DeleteContactNickname(ctx, actorID, targetID); err != nil {
+			return nil, err
+		}
+		return &NicknameResponse{UserID: targetID.Hex(), Nickname: nil}, nil
+	}
+
+	if err := s.friends.UpsertContactNickname(ctx, actorID, targetID, nickname); err != nil {
+		return nil, err
+	}
+	return &NicknameResponse{
+		UserID:   targetID.Hex(),
+		Nickname: optionalString(nickname),
+	}, nil
+}
+
+// ClearContactNickname removes the actor's private nickname for another user.
+func (s *Service) ClearContactNickname(ctx context.Context, actorID bson.ObjectID, targetUserIDRaw string) error {
+	_, err := s.SetContactNickname(ctx, actorID, targetUserIDRaw, "")
+	return err
+}
+
+// UnblockUser removes the actor's block of the target user.
+func (s *Service) UnblockUser(ctx context.Context, actorID bson.ObjectID, targetUserIDRaw string) error {
+	targetID, err := parseObjectID(targetUserIDRaw, "user_id")
+	if err != nil {
+		return err
+	}
+	if targetID == actorID {
+		return fmt.Errorf("%w: cannot unblock yourself", ErrInvalidInput)
+	}
+
+	if err := s.friends.DeleteBlock(ctx, actorID, targetID); err != nil {
+		return mapRepoError(err)
+	}
+	return nil
+}
+
+// ListBlocked returns users the authenticated user has blocked.
+func (s *Service) ListBlocked(ctx context.Context, userID bson.ObjectID, limitRaw, offsetRaw string) (*BlockedListResponse, error) {
+	limit, offset, err := parsePagination(limitRaw, offsetRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	blocks, total, err := s.friends.ListBlocksByBlocker(ctx, userID, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+
+	blockedIDs := make([]bson.ObjectID, 0, len(blocks))
+	for _, b := range blocks {
+		blockedIDs = append(blockedIDs, b.BlockedID)
+	}
+	usersByID, err := s.usersByID(ctx, blockedIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	items := make([]BlockedItem, 0, len(blocks))
+	for _, b := range blocks {
+		item := BlockedItem{
+			ID:        b.BlockedID.Hex(),
+			BlockedAt: b.CreatedAt,
+		}
+		if user := usersByID[b.BlockedID.Hex()]; user != nil {
+			item.Username = optionalString(user.Username)
+			item.DisplayName = optionalString(user.DisplayName)
+			item.ProfileImage = optionalString(user.ProfileImage)
+		}
+		items = append(items, item)
+	}
+
+	return &BlockedListResponse{
+		Items:  items,
+		Limit:  limit,
+		Offset: offset,
+		Total:  total,
+	}, nil
+}
+
 // FriendshipStatus returns the relationship between the authenticated user and another user.
 func (s *Service) FriendshipStatus(ctx context.Context, actorID bson.ObjectID, otherUserIDRaw string) (*FriendshipStatusResponse, error) {
 	otherID, err := parseObjectID(otherUserIDRaw, "user_id")
@@ -371,14 +573,43 @@ func (s *Service) FriendshipStatus(ctx context.Context, actorID bson.ObjectID, o
 		return nil, ErrUserNotFound
 	}
 
+	nick, err := s.friends.GetContactNickname(ctx, actorID, otherID)
+	if err != nil {
+		return nil, err
+	}
+	var nickPtr *string
+	if nick != "" {
+		nickPtr = optionalString(nick)
+	}
+
+	blockedByMe, blockedByOther, err := s.friends.FindBlockDirection(ctx, actorID, otherID)
+	if err != nil {
+		return nil, err
+	}
+	if blockedByMe {
+		return &FriendshipStatusResponse{
+			UserID:   otherID.Hex(),
+			Status:   model.RelationBlocked,
+			Nickname: nickPtr,
+		}, nil
+	}
+	if blockedByOther {
+		return &FriendshipStatusResponse{
+			UserID:   otherID.Hex(),
+			Status:   model.RelationBlockedBy,
+			Nickname: nickPtr,
+		}, nil
+	}
+
 	friends, err := s.friends.AreFriends(ctx, actorID, otherID)
 	if err != nil {
 		return nil, err
 	}
 	if friends {
 		return &FriendshipStatusResponse{
-			UserID: otherID.Hex(),
-			Status: model.RelationFriends,
+			UserID:   otherID.Hex(),
+			Status:   model.RelationFriends,
+			Nickname: nickPtr,
 		}, nil
 	}
 
@@ -392,6 +623,7 @@ func (s *Service) FriendshipStatus(ctx context.Context, actorID bson.ObjectID, o
 			UserID:    otherID.Hex(),
 			Status:    model.RelationRequestSent,
 			RequestID: &requestID,
+			Nickname:  nickPtr,
 		}, nil
 	}
 
@@ -405,13 +637,26 @@ func (s *Service) FriendshipStatus(ctx context.Context, actorID bson.ObjectID, o
 			UserID:    otherID.Hex(),
 			Status:    model.RelationRequestReceived,
 			RequestID: &requestID,
+			Nickname:  nickPtr,
 		}, nil
 	}
 
 	return &FriendshipStatusResponse{
-		UserID: otherID.Hex(),
-		Status: model.RelationNone,
+		UserID:   otherID.Hex(),
+		Status:   model.RelationNone,
+		Nickname: nickPtr,
 	}, nil
+}
+
+func normalizeContactNickname(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(trimmed) > model.MaxContactNicknameLength {
+		return "", fmt.Errorf("%w: nickname must be at most %d characters", ErrInvalidInput, model.MaxContactNicknameLength)
+	}
+	return trimmed, nil
 }
 
 func (s *Service) usersByID(ctx context.Context, ids []bson.ObjectID) (map[string]*authmodel.User, error) {
@@ -501,6 +746,10 @@ func mapRepoError(err error) error {
 		return ErrRequestAlreadyPending
 	case errors.Is(err, friendsrepo.ErrDuplicateFriendship):
 		return ErrAlreadyFriends
+	case errors.Is(err, friendsrepo.ErrDuplicateBlock):
+		return ErrAlreadyBlocked
+	case errors.Is(err, friendsrepo.ErrBlockNotFound):
+		return ErrBlockNotFound
 	default:
 		return err
 	}

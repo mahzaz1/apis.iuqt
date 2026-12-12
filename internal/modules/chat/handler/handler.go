@@ -73,10 +73,15 @@ type setRoleBody struct {
 	Role string `json:"role"`
 }
 
+type nicknameBody struct {
+	Nickname string `json:"nickname"`
+}
+
 // RegisterRoutes mounts authenticated chat routes on the mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/chat/conversations", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListConversations)))
 	mux.Handle("GET /api/v1/chat/conversations/archived", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListArchivedConversations)))
+	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/contact", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetPrivateContact)))
 	mux.Handle("POST /api/v1/chat/conversations", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.CreateOrGetConversation)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/archive", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ArchiveConversation)))
 	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}/archive", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.UnarchiveConversation)))
@@ -100,6 +105,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("DELETE /api/v1/chat/groups/{conversation_id}/members/{user_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.RemoveGroupMember)))
 	mux.Handle("POST /api/v1/chat/groups/{conversation_id}/leave", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.LeaveGroup)))
 	mux.Handle("POST /api/v1/chat/groups/{conversation_id}/members/{user_id}/role", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SetGroupMemberRole)))
+	mux.Handle("PUT /api/v1/chat/groups/{conversation_id}/nickname", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SetMyGroupNickname)))
 
 	mux.HandleFunc("GET /api/v1/chat/ws", h.ServeWS)
 }
@@ -131,6 +137,21 @@ func (h *Handler) ListArchivedConversations(w http.ResponseWriter, r *http.Reque
 
 	query := r.URL.Query()
 	result, err := h.service.ListArchivedConversations(r.Context(), userID, query.Get("limit"), query.Get("offset"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// GetPrivateContact returns contact + conversation actions payload for a private chat.
+func (h *Handler) GetPrivateContact(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.GetPrivateContact(r.Context(), userID, r.PathValue("conversation_id"))
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -618,6 +639,31 @@ func (h *Handler) SetGroupMemberRole(w http.ResponseWriter, r *http.Request) {
 		ConversationID: r.PathValue("conversation_id"),
 		UserID:         r.PathValue("user_id"),
 		Role:           req.Role,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyGroupEvent(appws.EventGroupUpdated, result, nil)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// SetMyGroupNickname sets or clears the authenticated user's nickname in a group.
+func (h *Handler) SetMyGroupNickname(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req nicknameBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	result, err := h.service.SetMyGroupNickname(r.Context(), service.SetGroupNicknameInput{
+		ActorID:        actorID,
+		ConversationID: r.PathValue("conversation_id"),
+		Nickname:       req.Nickname,
 	})
 	if err != nil {
 		writeServiceError(w, err)

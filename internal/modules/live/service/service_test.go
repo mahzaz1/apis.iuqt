@@ -19,12 +19,19 @@ import (
 
 type fakeFriends struct {
 	friends map[string]bool
+	blocked map[string]bool
 }
 
 func (f fakeFriends) AreFriends(_ context.Context, a, b bson.ObjectID) (bool, error) {
 	key := a.Hex() + ":" + b.Hex()
 	key2 := b.Hex() + ":" + a.Hex()
 	return f.friends[key] || f.friends[key2], nil
+}
+
+func (f fakeFriends) IsBlockedEitherWay(_ context.Context, a, b bson.ObjectID) (bool, error) {
+	key := a.Hex() + ":" + b.Hex()
+	key2 := b.Hex() + ":" + a.Hex()
+	return f.blocked[key] || f.blocked[key2], nil
 }
 
 type fakeUsers struct {

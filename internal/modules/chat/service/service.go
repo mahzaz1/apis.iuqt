@@ -76,6 +76,7 @@ type ChatStore interface {
 	CreateGroupConversation(ctx context.Context, conv *model.Conversation) (*model.Conversation, error)
 	UpdateGroupMeta(ctx context.Context, conversationID bson.ObjectID, name, description *string, imageMediaID *bson.ObjectID, clearImage bool) (*model.Conversation, error)
 	ReplaceGroupMembership(ctx context.Context, conversationID bson.ObjectID, participants []bson.ObjectID, members []model.GroupMember, active bool) (*model.Conversation, error)
+	SetGroupMemberNickname(ctx context.Context, conversationID, userID bson.ObjectID, nickname string) (*model.Conversation, error)
 	FindConversationByID(ctx context.Context, id bson.ObjectID) (*model.Conversation, error)
 	AreFriends(ctx context.Context, userA, userB bson.ObjectID) (bool, error)
 	SaveMessage(ctx context.Context, msg *model.Message) (*model.Message, error)
@@ -107,19 +108,30 @@ type ChatStore interface {
 	EnsureSoftLeftGroupMember(ctx context.Context, conversationID, userID bson.ObjectID) (*model.Conversation, error)
 	SetConversationArchived(ctx context.Context, userID, conversationID bson.ObjectID, archived bool) error
 	SetConversationPinned(ctx context.Context, userID, conversationID bson.ObjectID, pinned bool) error
+	GetConversationUserFlags(ctx context.Context, userID, conversationID bson.ObjectID) (chatrepo.ConversationUserFlags, error)
+}
+
+// NicknameLookup loads private contact nicknames for the viewing user.
+type NicknameLookup interface {
+	NicknamesAmong(ctx context.Context, ownerID bson.ObjectID, targetIDs []bson.ObjectID) (map[string]string, error)
+	GetContactNickname(ctx context.Context, ownerID, targetID bson.ObjectID) (string, error)
+	FindBlockDirection(ctx context.Context, actorID, otherID bson.ObjectID) (blockedByMe, blockedByOther bool, err error)
+	AreFriends(ctx context.Context, userA, userB bson.ObjectID) (bool, error)
+	FindPendingRequest(ctx context.Context, senderID, receiverID bson.ObjectID) (requestID string, found bool, err error)
 }
 
 // Service holds chat business logic.
 type Service struct {
-	chat   ChatStore
-	users  *authrepo.Repository
-	online OnlineChecker
-	media  MediaLookup
+	chat      ChatStore
+	users     *authrepo.Repository
+	online    OnlineChecker
+	media     MediaLookup
+	nicknames NicknameLookup
 }
 
-// New creates a chat service. online and media may be nil when unused by the call path.
-func New(chat ChatStore, users *authrepo.Repository, online OnlineChecker, media MediaLookup) *Service {
-	return &Service{chat: chat, users: users, online: online, media: media}
+// New creates a chat service. online, media, and nicknames may be nil when unused.
+func New(chat ChatStore, users *authrepo.Repository, online OnlineChecker, media MediaLookup, nicknames NicknameLookup) *Service {
+	return &Service{chat: chat, users: users, online: online, media: media, nicknames: nicknames}
 }
 
 func newServiceWithDeps(chat ChatStore, media MediaLookup) *Service {
@@ -280,7 +292,7 @@ func (s *Service) SendTextMessage(ctx context.Context, in SendTextInput) (*Messa
 	if err != nil {
 		return nil, err
 	}
-	return s.messageResponseWithSender(ctx, saved)
+	return s.messageResponseWithSender(ctx, saved, conv)
 }
 
 // SendMediaInput is the authenticated send-media-message command (image, video, or audio).
@@ -399,7 +411,7 @@ func (s *Service) SendMediaMessage(ctx context.Context, in SendMediaInput) (*Mes
 	if err != nil {
 		return nil, err
 	}
-	return s.messageResponseWithSender(ctx, saved)
+	return s.messageResponseWithSender(ctx, saved, conv)
 }
 
 func (s *Service) persistMessage(ctx context.Context, conv *model.Conversation, msg *model.Message) (*model.Message, error) {
@@ -988,6 +1000,7 @@ type PublicParticipant struct {
 	UserID       string     `json:"user_id"`
 	Username     *string    `json:"username"`
 	DisplayName  *string    `json:"display_name"`
+	Nickname     *string    `json:"nickname,omitempty"`
 	ProfileImage *string    `json:"profile_image"`
 	Online       bool       `json:"online"`
 	LastSeenAt   *time.Time `json:"last_seen_at"` // null while online or never seen
@@ -1212,6 +1225,13 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 		return nil, err
 	}
 	onlineByUser := s.onlineByIDs(ctx, participantIDs)
+	nickByPeer := map[string]string{}
+	if s.nicknames != nil && len(participantIDs) > 0 {
+		nickByPeer, err = s.nicknames.NicknamesAmong(ctx, userID, participantIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	items := make([]ConversationListItem, 0, len(listed))
 	for _, row := range listed {
@@ -1230,6 +1250,9 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 				continue
 			}
 			participant := toPublicParticipant(otherID, usersByID[otherID.Hex()], onlineByUser[otherID.Hex()])
+			if nick := nickByPeer[otherID.Hex()]; nick != "" {
+				participant.Nickname = optionalString(nick)
+			}
 			item.Participant = &participant
 			item.UnreadCount = privateUnread[conv.ID.Hex()]
 			item.CanMessage = canMessageByUser[otherID.Hex()]
@@ -1245,6 +1268,7 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 			item.UnreadCount = groupUnread[conv.ID.Hex()]
 			// Same pattern as unfriend: thread stays listed, messaging blocked after leave/remove.
 			item.CanMessage = conv.IsActive() && conv.IsActiveMember(userID)
+			applyGroupNicknamesToLastMessage(item.LastMessage, conv)
 		default:
 			continue
 		}
@@ -1300,6 +1324,44 @@ func toPublicParticipant(userID bson.ObjectID, user *authmodel.User, online bool
 		participant.LastSeenAt = user.LastSeenAt
 	}
 	return participant
+}
+
+func groupNicknameByUser(conv *model.Conversation) map[string]string {
+	out := map[string]string{}
+	if conv == nil {
+		return out
+	}
+	for _, m := range conv.Members {
+		if m.Nickname != "" {
+			out[m.UserID.Hex()] = m.Nickname
+		}
+	}
+	return out
+}
+
+func applyGroupNicknamesToLastMessage(summary *LastMessageSummary, conv model.Conversation) {
+	if summary == nil || summary.Sender == nil {
+		return
+	}
+	nick := groupNicknameByUser(&conv)[summary.SenderID]
+	if nick == "" {
+		return
+	}
+	summary.Sender.DisplayName = optionalString(nick)
+}
+
+func applyGroupNicknamesToSenders(items []HistoryMessageItem, conv *model.Conversation) {
+	nicks := groupNicknameByUser(conv)
+	if len(nicks) == 0 {
+		return
+	}
+	for i := range items {
+		nick := nicks[items[i].SenderID]
+		if nick == "" || items[i].Sender == nil {
+			continue
+		}
+		items[i].Sender.DisplayName = optionalString(nick)
+	}
 }
 
 func toLastMessageSummary(msg *model.Message, usersByID ...map[string]*authmodel.User) *LastMessageSummary {
@@ -1463,7 +1525,7 @@ func (s *Service) ListMessageHistory(ctx context.Context, in ListMessageHistoryI
 		page = buildMessageHistoryPage(rows, limit)
 	}
 	page.Direction = direction
-	if err := s.enrichHistoryItems(ctx, in.UserID, conv.Type, page.Items); err != nil {
+	if err := s.enrichHistoryItems(ctx, in.UserID, conv, page.Items); err != nil {
 		return nil, err
 	}
 	page.CanMessage = meta.CanMessage
@@ -1543,7 +1605,7 @@ func (s *Service) ListMessagesAround(ctx context.Context, in ListMessagesAroundI
 	for _, msg := range rows {
 		items = append(items, toHistoryMessageItem(msg))
 	}
-	if err := s.enrichHistoryItems(ctx, in.UserID, conv.Type, items); err != nil {
+	if err := s.enrichHistoryItems(ctx, in.UserID, conv, items); err != nil {
 		return nil, err
 	}
 
@@ -1606,9 +1668,13 @@ func (s *Service) conversationViewMeta(ctx context.Context, conv *model.Conversa
 	return meta, nil
 }
 
-func (s *Service) enrichHistoryItems(ctx context.Context, viewerID bson.ObjectID, convType string, items []HistoryMessageItem) error {
+func (s *Service) enrichHistoryItems(ctx context.Context, viewerID bson.ObjectID, conv *model.Conversation, items []HistoryMessageItem) error {
 	if len(items) == 0 {
 		return nil
+	}
+	convType := ""
+	if conv != nil {
+		convType = conv.Type
 	}
 	if convType == model.ConversationTypeGroup {
 		messageIDs := make([]bson.ObjectID, 0, len(items))
@@ -1634,7 +1700,54 @@ func (s *Service) enrichHistoryItems(ctx context.Context, viewerID bson.ObjectID
 	if err := s.attachHistorySenders(ctx, items); err != nil {
 		return err
 	}
+	if convType == model.ConversationTypeGroup {
+		applyGroupNicknamesToSenders(items, conv)
+	} else if convType == model.ConversationTypePrivate {
+		if err := s.applyContactNicknamesToSenders(ctx, viewerID, items); err != nil {
+			return err
+		}
+	}
 	return s.attachHistoryReplies(ctx, viewerID, items)
+}
+
+func (s *Service) applyContactNicknamesToSenders(ctx context.Context, viewerID bson.ObjectID, items []HistoryMessageItem) error {
+	if s == nil || s.nicknames == nil || len(items) == 0 {
+		return nil
+	}
+	ids := make([]bson.ObjectID, 0, len(items))
+	seen := map[string]struct{}{}
+	for _, item := range items {
+		if item.SenderID == "" || item.SenderID == viewerID.Hex() {
+			continue
+		}
+		if _, ok := seen[item.SenderID]; ok {
+			continue
+		}
+		oid, err := bson.ObjectIDFromHex(item.SenderID)
+		if err != nil {
+			continue
+		}
+		seen[item.SenderID] = struct{}{}
+		ids = append(ids, oid)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	nicks, err := s.nicknames.NicknamesAmong(ctx, viewerID, ids)
+	if err != nil {
+		return err
+	}
+	if len(nicks) == 0 {
+		return nil
+	}
+	for i := range items {
+		nick := nicks[items[i].SenderID]
+		if nick == "" || items[i].Sender == nil {
+			continue
+		}
+		items[i].Sender.DisplayName = optionalString(nick)
+	}
+	return nil
 }
 
 func normalizeHistoryDirection(raw string) (string, error) {
@@ -1800,7 +1913,7 @@ func (s *Service) attachHistorySenders(ctx context.Context, items []HistoryMessa
 	return nil
 }
 
-func (s *Service) messageResponseWithSender(ctx context.Context, msg *model.Message) (*MessageResponse, error) {
+func (s *Service) messageResponseWithSender(ctx context.Context, msg *model.Message, conv *model.Conversation) (*MessageResponse, error) {
 	resp := toMessageResponse(msg)
 	if msg == nil {
 		return resp, nil
@@ -1813,6 +1926,11 @@ func (s *Service) messageResponseWithSender(ctx context.Context, msg *model.Mess
 		resp.Sender = toMessageSender(msg.SenderID, user)
 	} else {
 		resp.Sender = toMessageSender(msg.SenderID, nil)
+	}
+	if conv != nil && conv.Type == model.ConversationTypeGroup && resp.Sender != nil {
+		if nick := groupNicknameByUser(conv)[msg.SenderID.Hex()]; nick != "" {
+			resp.Sender.DisplayName = optionalString(nick)
+		}
 	}
 	if err := s.attachMessageReplyPreview(ctx, msg.SenderID, resp); err != nil {
 		return nil, err

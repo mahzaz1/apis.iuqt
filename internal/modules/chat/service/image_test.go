@@ -55,6 +55,25 @@ func (f *fakeChatStore) ReplaceGroupMembership(ctx context.Context, conversation
 	cp := *f.conv
 	return &cp, nil
 }
+func (f *fakeChatStore) SetGroupMemberNickname(ctx context.Context, conversationID, userID bson.ObjectID, nickname string) (*model.Conversation, error) {
+	if f.conv == nil || f.conv.ID != conversationID {
+		return nil, chatrepo.ErrConversationNotFound
+	}
+	found := false
+	for i := range f.conv.Members {
+		if f.conv.Members[i].UserID == userID && f.conv.Members[i].IsActive() {
+			f.conv.Members[i].Nickname = nickname
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, chatrepo.ErrConversationNotFound
+	}
+	f.conv.UpdatedAt = time.Now().UTC()
+	cp := *f.conv
+	return &cp, nil
+}
 func (f *fakeChatStore) FindConversationByID(ctx context.Context, id bson.ObjectID) (*model.Conversation, error) {
 	if f.findErr != nil {
 		return nil, f.findErr
@@ -150,6 +169,9 @@ func (f *fakeChatStore) SetConversationArchived(ctx context.Context, userID, con
 }
 func (f *fakeChatStore) SetConversationPinned(ctx context.Context, userID, conversationID bson.ObjectID, pinned bool) error {
 	return nil
+}
+func (f *fakeChatStore) GetConversationUserFlags(ctx context.Context, userID, conversationID bson.ObjectID) (chatrepo.ConversationUserFlags, error) {
+	return chatrepo.ConversationUserFlags{}, nil
 }
 func (f *fakeChatStore) FindLatestMessagesByConversationIDs(ctx context.Context, conversationIDs []bson.ObjectID, viewerID bson.ObjectID) (map[string]*model.Message, error) {
 	return nil, errors.New("not implemented")

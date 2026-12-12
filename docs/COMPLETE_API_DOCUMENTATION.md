@@ -510,7 +510,7 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 }
 ```
 
-**How it behaves:** Creates pending request. Cannot request self; conflicts if already friends / pending. Some errors may include extra fields for UI.
+**How it behaves:** Creates pending request. Cannot request self; conflicts if already friends / pending. Forbidden if either user has blocked the other. Some errors may include extra fields for UI.
 
 ---
 
@@ -663,9 +663,104 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 }
 ```
 
-`status` examples: `none` · `friends` · `request_sent` · `request_received` (exact strings as returned by API).
+`status` examples: `none` · `friends` · `request_sent` · `request_received` · `blocked` · `blocked_by` (exact strings as returned by API).
 
-**How it behaves:** Used on search result screens to show Add / Pending / Message actions.
+**How it behaves:** Used on search result screens to show Add / Pending / Message / Block / Unblock actions. `blocked` means you blocked them; `blocked_by` means they blocked you.
+
+---
+
+### API 24a — Set contact nickname
+
+**Endpoint:** `PUT /api/v1/friends/nicknames/{user_id}`  
+**Auth:** Bearer  
+
+**Payload**
+
+```json
+{ "nickname": "Boss" }
+```
+
+Empty string clears. Max **50** characters. **Private to you** — only your lists/chats show it.
+
+**Response — 200**
+
+```json
+{ "user_id": "...", "nickname": "Boss" }
+```
+
+**Also:** `DELETE /api/v1/friends/nicknames/{user_id}` clears. Friends list items include `nickname` when set.
+
+---
+
+### API 24b — Block user
+
+**Endpoint:** `POST /api/v1/friends/block`  
+**Auth:** Bearer  
+
+**Payload**
+
+```json
+{ "user_id": "<ObjectID>" }
+```
+
+**Response — 201**
+
+```json
+{
+  "id": "...",
+  "username": "...",
+  "display_name": "...",
+  "profile_image": "...",
+  "blocked_at": "..."
+}
+```
+
+**How it behaves:** Creates a directed block (you → them). Removes friendship if any; cancels pending requests both ways. Messaging / 1:1 calling become unavailable (`can_message` false). Neither side can send or accept friend requests while a block exists either way. Idempotent conflict if already blocked by you (`409`).
+
+---
+
+### API 24c — Unblock user
+
+**Endpoint:** `DELETE /api/v1/friends/block/{user_id}`  
+**Auth:** Bearer  
+**Payload:** none
+
+**Response — 200**
+
+```json
+{ "message": "user unblocked" }
+```
+
+**How it behaves:** Removes **your** block only. Does not restore friendship; either user may send a new friend request after unblock (unless the other side still has a block).
+
+---
+
+### API 24d — List blocked users
+
+**Endpoint:** `GET /api/v1/friends/blocked?limit=50&offset=0`  
+**Auth:** Bearer  
+**Payload:** none
+
+**Response — 200**
+
+```json
+{
+  "items": [
+    {
+      "id": "...",
+      "username": "...",
+      "display_name": "...",
+      "profile_image": "...",
+      "blocked_at": "..."
+    }
+  ],
+  "limit": 50,
+  "offset": 0,
+  "total": 1
+}
+```
+
+**How it behaves:** Paginated list of users **you** blocked (newest first).
 
 ---
 
@@ -785,6 +880,48 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 ```
 
 **How it behaves:** Inbox for private + group chats (your archived threads are hidden). **Pinned chats appear first** (newest pin first), then unpinned by last activity. Presence on private `participant.online` / `last_seen_at`. Pin/archive are **per user**.
+
+---
+
+### API 28a — Private contact detail
+
+**Endpoint:** `GET /api/v1/chat/conversations/{conversation_id}/contact`  
+**Auth:** Bearer  
+
+**Response — 200**
+
+```json
+{
+  "conversation_id": "...",
+  "type": "private",
+  "user": {
+    "user_id": "...",
+    "username": "...",
+    "display_name": "...",
+    "nickname": "Boss",
+    "profile_image": null,
+    "online": true,
+    "last_seen_at": null
+  },
+  "relationship": {
+    "status": "friends",
+    "request_id": null,
+    "can_message": true,
+    "can_unfriend": true,
+    "can_block": true,
+    "can_unblock": false
+  },
+  "conversation": {
+    "pinned": false,
+    "archived": false,
+    "created_at": "...",
+    "updated_at": "...",
+    "last_message_at": "..."
+  }
+}
+```
+
+**How it behaves:** Private chats only. Aggregates peer profile, your nickname for them, friendship/block status, and your pin/archive flags for the contact-info panel. Groups return `400`.
 
 ---
 
@@ -1128,6 +1265,23 @@ Fields: `username`, `display_name`, `gender`, `address`, `profile_image`, `file`
 **Response — 200:** `GroupResponse`
 
 **How it behaves:** Admins update name/description/image. `clear_image: true` removes avatar. Emits `group.updated`.
+
+---
+
+### API 37b — Set my group nickname
+
+**Endpoint:** `PUT /api/v1/chat/groups/{conversation_id}/nickname`  
+**Auth:** Bearer
+
+**Payload**
+
+```json
+{ "nickname": "Papa" }
+```
+
+Empty string clears. Max **50** characters. Only **active** members can set **their own** nickname. **Visible to all group members** (also used as `display_name` in member/message payloads). Emits `group.updated`.
+
+**Response — 200:** `GroupResponse` (members include `nickname`)
 
 ---
 
@@ -1636,10 +1790,16 @@ Incoming mid-call extras: `status`, `mid_call_invite` — use **Join**, not Acce
 | 22 | GET | `/api/v1/friends` | Bearer |
 | 23 | DELETE | `/api/v1/friends/{user_id}` | Bearer |
 | 24 | GET | `/api/v1/friends/status/{user_id}` | Bearer |
+| 24a | PUT | `/api/v1/friends/nicknames/{user_id}` | Bearer |
+| 24a | DELETE | `/api/v1/friends/nicknames/{user_id}` | Bearer |
+| 24b | POST | `/api/v1/friends/block` | Bearer |
+| 24c | DELETE | `/api/v1/friends/block/{user_id}` | Bearer |
+| 24d | GET | `/api/v1/friends/blocked` | Bearer |
 | 25 | POST | `/api/v1/media/upload` | Bearer |
 | 26 | GET | `/api/v1/media/{media_id}` | Bearer |
 | 27 | GET | `/api/v1/media/public/{media_id}` | Public |
 | 28 | GET | `/api/v1/chat/conversations` | Bearer |
+| 28a | GET | `/api/v1/chat/conversations/{id}/contact` | Bearer |
 | 28b | GET | `/api/v1/chat/conversations/archived` | Bearer |
 | 28c | POST | `/api/v1/chat/conversations/{id}/archive` | Bearer |
 | 28d | DELETE | `/api/v1/chat/conversations/{id}/archive` | Bearer |
@@ -1654,6 +1814,7 @@ Incoming mid-call extras: `status`, `mid_call_invite` — use **Join**, not Acce
 | 35 | POST | `/api/v1/chat/groups` | Bearer |
 | 36 | GET | `/api/v1/chat/groups/{id}` | Bearer |
 | 37 | PATCH | `/api/v1/chat/groups/{id}` | Bearer |
+| 37b | PUT | `/api/v1/chat/groups/{id}/nickname` | Bearer |
 | 38 | POST | `/api/v1/chat/groups/{id}/members` | Bearer |
 | 38b | POST | `/api/v1/chat/groups/{id}/join` | Bearer |
 | 39 | DELETE | `/api/v1/chat/groups/{id}/members/{user_id}` | Bearer |

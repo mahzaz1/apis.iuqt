@@ -181,7 +181,7 @@ func run() error {
 	usersSvc := usersservice.New(repo, mediaSvc)
 	usersHTTP := usershandler.New(usersSvc, tokenManager, cfg.MediaMaxUploadBytes)
 
-	chatSvc := chatservice.New(chatRepo, repo, onlineStatus, mediaRepo)
+	chatSvc := chatservice.New(chatRepo, repo, onlineStatus, mediaRepo, friendsRepo)
 	chatHub.SetPresenceObserver(appws.NewPresenceFanout(repo, friendsRepo, chatHub))
 	chatHTTP := chathandler.New(chatSvc, tokenManager, chatHub)
 	fmt.Printf("Media local storage ready (dir=%s max_upload_bytes=%d)\n", cfg.MediaUploadDir, cfg.MediaMaxUploadBytes)

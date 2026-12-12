@@ -31,10 +31,11 @@ var (
 	ErrConversationNotFound = errors.New("conversation not found")
 )
 
-// FriendshipChecker reports whether two users are friends.
+// FriendshipChecker reports whether two users are friends or blocked.
 type FriendshipChecker interface {
 	AreFriends(ctx context.Context, userA, userB bson.ObjectID) (bool, error)
 	FriendIDsAmong(ctx context.Context, userID bson.ObjectID, otherIDs []bson.ObjectID) (map[string]bool, error)
+	IsBlockedEitherWay(ctx context.Context, userA, userB bson.ObjectID) (bool, error)
 }
 
 // Repository provides MongoDB access for conversation and message data.
@@ -291,6 +292,13 @@ func (r *Repository) CreatePrivateConversation(ctx context.Context, userA, userB
 		return nil, false, ErrSameUser
 	}
 
+	blocked, err := r.friends.IsBlockedEitherWay(ctx, userA, userB)
+	if err != nil {
+		return nil, false, fmt.Errorf("check block: %w", err)
+	}
+	if blocked {
+		return nil, false, ErrNotFriends
+	}
 	ok, err := r.friends.AreFriends(ctx, userA, userB)
 	if err != nil {
 		return nil, false, fmt.Errorf("check friendship: %w", err)
@@ -336,8 +344,15 @@ func (r *Repository) CreatePrivateConversation(ctx context.Context, userA, userB
 	return conv, true, nil
 }
 
-// AreFriends reports whether the two users are currently friends.
+// AreFriends reports whether the two users are currently friends and not blocked either way.
 func (r *Repository) AreFriends(ctx context.Context, userA, userB bson.ObjectID) (bool, error) {
+	blocked, err := r.friends.IsBlockedEitherWay(ctx, userA, userB)
+	if err != nil {
+		return false, err
+	}
+	if blocked {
+		return false, nil
+	}
 	return r.friends.AreFriends(ctx, userA, userB)
 }
 
@@ -1303,6 +1318,49 @@ func (r *Repository) UpdateGroupMeta(
 	return &updated, nil
 }
 
+// SetGroupMemberNickname sets or clears the active member's per-group nickname.
+// Empty nickname clears the field. Returns ErrConversationNotFound if the user
+// is not an active member of an active/existing group.
+func (r *Repository) SetGroupMemberNickname(ctx context.Context, conversationID, userID bson.ObjectID, nickname string) (*model.Conversation, error) {
+	now := time.Now().UTC()
+	filter := bson.M{
+		"_id":  conversationID,
+		"type": model.ConversationTypeGroup,
+		"members": bson.M{
+			"$elemMatch": bson.M{
+				"user_id": userID,
+				"left_at": nil,
+			},
+		},
+	}
+
+	var update bson.M
+	if nickname == "" {
+		update = bson.M{
+			"$unset": bson.M{"members.$.nickname": ""},
+			"$set":   bson.M{"updated_at": now},
+		}
+	} else {
+		update = bson.M{
+			"$set": bson.M{
+				"members.$.nickname": nickname,
+				"updated_at":         now,
+			},
+		}
+	}
+
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	var updated model.Conversation
+	err := r.conversations.FindOneAndUpdate(ctx, filter, update, opts).Decode(&updated)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrConversationNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("set group member nickname: %w", err)
+	}
+	return &updated, nil
+}
+
 // ReplaceGroupMembership writes participants + members and optionally deactivates the group.
 func (r *Repository) ReplaceGroupMembership(
 	ctx context.Context,
@@ -1629,6 +1687,31 @@ func (r *Repository) ListArchivedConversationIDs(ctx context.Context, userID bso
 		return nil, fmt.Errorf("iterate archived conversation ids: %w", err)
 	}
 	return out, nil
+}
+
+// ConversationUserFlags is per-viewer pin/archive state for one conversation.
+type ConversationUserFlags struct {
+	Pinned   bool
+	Archived bool
+}
+
+// GetConversationUserFlags returns pin/archive flags for a viewer (defaults false when missing).
+func (r *Repository) GetConversationUserFlags(ctx context.Context, userID, conversationID bson.ObjectID) (ConversationUserFlags, error) {
+	var doc struct {
+		Pinned   bool `bson:"pinned"`
+		Archived bool `bson:"archived"`
+	}
+	err := r.conversationUserStates.FindOne(ctx, bson.M{
+		"user_id":         userID,
+		"conversation_id": conversationID,
+	}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return ConversationUserFlags{}, nil
+	}
+	if err != nil {
+		return ConversationUserFlags{}, fmt.Errorf("get conversation user flags: %w", err)
+	}
+	return ConversationUserFlags{Pinned: doc.Pinned, Archived: doc.Archived}, nil
 }
 
 // SetConversationArchived upserts per-user archive state for a conversation.

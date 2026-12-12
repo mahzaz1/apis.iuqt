@@ -40,9 +40,10 @@ var (
 	ErrNotGroupMember       = errors.New("not an active group member")
 )
 
-// FriendshipChecker reports friendship.
+// FriendshipChecker reports friendship and block state.
 type FriendshipChecker interface {
 	AreFriends(ctx context.Context, userA, userB bson.ObjectID) (bool, error)
+	IsBlockedEitherWay(ctx context.Context, userA, userB bson.ObjectID) (bool, error)
 }
 
 // GroupLookup loads group conversations for membership checks.
@@ -257,6 +258,13 @@ func (s *Service) StartPrivateCall(ctx context.Context, in StartPrivateInput) (*
 	callee, err := s.requireUser(ctx, calleeID)
 	if err != nil {
 		return nil, err
+	}
+	blocked, err := s.friends.IsBlockedEitherWay(ctx, in.CallerID, calleeID)
+	if err != nil {
+		return nil, err
+	}
+	if blocked {
+		return nil, ErrNotFriends
 	}
 	friends, err := s.friends.AreFriends(ctx, in.CallerID, calleeID)
 	if err != nil {
@@ -533,6 +541,13 @@ func (s *Service) AddParticipants(ctx context.Context, in AddParticipantsInput) 
 				return nil, fmt.Errorf("%w: invitee is not an active group member", ErrNotGroupMember)
 			}
 		} else {
+			blocked, err := s.friends.IsBlockedEitherWay(ctx, in.ActorID, inviteeID)
+			if err != nil {
+				return nil, err
+			}
+			if blocked {
+				return nil, ErrNotFriends
+			}
 			friends, err := s.friends.AreFriends(ctx, in.ActorID, inviteeID)
 			if err != nil {
 				return nil, err

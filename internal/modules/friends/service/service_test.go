@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"apis.iuqt/internal/modules/friends/model"
@@ -122,5 +123,64 @@ func TestOtherUserID(t *testing.T) {
 	}
 	if got := otherUserID(fs, b); got != a {
 		t.Fatalf("got %v, want %v", got, a)
+	}
+}
+
+func TestBlockUserRejectsSelf(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{}
+	id := bson.NewObjectID()
+	_, err := svc.BlockUser(t.Context(), id, id.Hex())
+	if !errors.Is(err, ErrSelfBlock) {
+		t.Fatalf("expected ErrSelfBlock, got %v", err)
+	}
+}
+
+func TestBlockUserRejectsInvalidID(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{}
+	_, err := svc.BlockUser(t.Context(), bson.NewObjectID(), "bad-id")
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestUnblockUserRejectsEmptyID(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{}
+	err := svc.UnblockUser(t.Context(), bson.NewObjectID(), "")
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestNormalizeContactNickname(t *testing.T) {
+	t.Parallel()
+
+	got, err := normalizeContactNickname("  Boss  ")
+	if err != nil || got != "Boss" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+	got, err = normalizeContactNickname("   ")
+	if err != nil || got != "" {
+		t.Fatalf("empty clear: got %q err=%v", got, err)
+	}
+	long := strings.Repeat("a", model.MaxContactNicknameLength+1)
+	if _, err := normalizeContactNickname(long); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for long nickname, got %v", err)
+	}
+}
+
+func TestSetContactNicknameRejectsSelf(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{}
+	id := bson.NewObjectID()
+	_, err := svc.SetContactNickname(t.Context(), id, id.Hex(), "Me")
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput, got %v", err)
 	}
 }

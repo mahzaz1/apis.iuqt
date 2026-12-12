@@ -63,9 +63,17 @@ type GroupMemberResponse struct {
 	LeftAt       *time.Time `json:"left_at,omitempty"`
 	Username     *string    `json:"username"`
 	DisplayName  *string    `json:"display_name"`
+	Nickname     *string    `json:"nickname,omitempty"`
 	ProfileImage *string    `json:"profile_image"`
 	Online       bool       `json:"online"`
 	LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
+}
+
+// SetGroupNicknameInput sets the actor's own nickname inside a group.
+type SetGroupNicknameInput struct {
+	ActorID        bson.ObjectID
+	ConversationID string
+	Nickname       string
 }
 
 // GroupResponse is the API representation of a group conversation.
@@ -707,6 +715,49 @@ func markMemberLeft(members []model.GroupMember, userID bson.ObjectID, leftAt ti
 	return out
 }
 
+// SetMyGroupNickname sets or clears the actor's nickname in a group (visible to all members).
+func (s *Service) SetMyGroupNickname(ctx context.Context, in SetGroupNicknameInput) (*GroupResponse, error) {
+	conversationID, err := parseObjectID(in.ConversationID, "conversation_id")
+	if err != nil {
+		return nil, err
+	}
+	nickname, err := normalizeGroupNickname(in.Nickname)
+	if err != nil {
+		return nil, err
+	}
+
+	conv, err := s.chat.FindConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil || conv.Type != model.ConversationTypeGroup {
+		return nil, ErrConversationNotFound
+	}
+	if !conv.IsActiveMember(in.ActorID) {
+		return nil, ErrForbidden
+	}
+
+	updated, err := s.chat.SetGroupMemberNickname(ctx, conversationID, in.ActorID, nickname)
+	if err != nil {
+		if errorsIsConversationNotFound(err) {
+			return nil, ErrForbidden
+		}
+		return nil, err
+	}
+	return s.buildGroupResponse(ctx, updated, in.ActorID)
+}
+
+func normalizeGroupNickname(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(trimmed) > model.MaxGroupNicknameLength {
+		return "", fmt.Errorf("%w: nickname must be at most %d characters", ErrInvalidInput, model.MaxGroupNicknameLength)
+	}
+	return trimmed, nil
+}
+
 // buildGroupResponse builds a group payload and attaches member profile fields.
 func (s *Service) buildGroupResponse(ctx context.Context, conv *model.Conversation, viewerID bson.ObjectID) (*GroupResponse, error) {
 	resp := toGroupResponse(conv, viewerID)
@@ -732,11 +783,18 @@ func (s *Service) buildGroupResponse(ctx context.Context, conv *model.Conversati
 		user := usersByID[uid]
 		if user != nil {
 			resp.Members[i].Username = optionalString(user.Username)
-			resp.Members[i].DisplayName = optionalString(user.DisplayName)
+			// Prefer group nickname for display when set (visible to all members).
+			if resp.Members[i].Nickname != nil && *resp.Members[i].Nickname != "" {
+				resp.Members[i].DisplayName = resp.Members[i].Nickname
+			} else {
+				resp.Members[i].DisplayName = optionalString(user.DisplayName)
+			}
 			resp.Members[i].ProfileImage = optionalString(user.ProfileImage)
 			if !onlineByUser[uid] {
 				resp.Members[i].LastSeenAt = user.LastSeenAt
 			}
+		} else if resp.Members[i].Nickname != nil && *resp.Members[i].Nickname != "" {
+			resp.Members[i].DisplayName = resp.Members[i].Nickname
 		}
 		resp.Members[i].Online = onlineByUser[uid]
 	}
@@ -749,12 +807,16 @@ func toGroupResponse(conv *model.Conversation, viewerID bson.ObjectID) *GroupRes
 	}
 	members := make([]GroupMemberResponse, 0, len(conv.Members))
 	for _, m := range conv.Members {
-		members = append(members, GroupMemberResponse{
+		item := GroupMemberResponse{
 			UserID:   m.UserID.Hex(),
 			Role:     m.Role,
 			JoinedAt: m.JoinedAt,
 			LeftAt:   m.LeftAt,
-		})
+		}
+		if m.Nickname != "" {
+			item.Nickname = optionalString(m.Nickname)
+		}
+		members = append(members, item)
 	}
 	participants := make([]string, 0, len(conv.Participants))
 	for _, id := range conv.Participants {

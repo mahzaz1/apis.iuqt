@@ -142,7 +142,7 @@ func TestListMessagesAroundReturnsWindowWithoutFullScan(t *testing.T) {
 		},
 		messages: msgs,
 	}
-	svc := New(store, nil, nil, nil)
+	svc := New(store, nil, nil, nil, nil)
 
 	got, err := svc.ListMessagesAround(t.Context(), ListMessagesAroundInput{
 		UserID:         viewer,
@@ -189,7 +189,7 @@ func TestListMessagesAroundNotFound(t *testing.T) {
 			friends: true,
 		},
 	}
-	svc := New(store, nil, nil, nil)
+	svc := New(store, nil, nil, nil, nil)
 	_, err := svc.ListMessagesAround(t.Context(), ListMessagesAroundInput{
 		UserID:         viewer,
 		ConversationID: conversationID.Hex(),

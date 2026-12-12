@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	friendRequestsCollection = "friend_requests"
-	friendshipsCollection    = "friendships"
+	friendRequestsCollection  = "friend_requests"
+	friendshipsCollection     = "friendships"
+	blocksCollection          = "user_blocks"
+	contactNicknamesCollection = "contact_nicknames"
 )
 
 var (
@@ -32,21 +34,29 @@ var (
 	ErrNotPending = errors.New("friend request is not pending")
 	// ErrForbidden is returned when the actor is not allowed to modify the request.
 	ErrForbidden = errors.New("forbidden")
+	// ErrDuplicateBlock is returned when the blocker already blocked the user.
+	ErrDuplicateBlock = errors.New("user already blocked")
+	// ErrBlockNotFound is returned when no block exists from the actor to the target.
+	ErrBlockNotFound = errors.New("block not found")
 )
 
 // Repository provides MongoDB access for friendship data.
 type Repository struct {
-	client   *mongo.Client
-	requests *mongo.Collection
-	friends  *mongo.Collection
+	client    *mongo.Client
+	requests  *mongo.Collection
+	friends   *mongo.Collection
+	blocks    *mongo.Collection
+	nicknames *mongo.Collection
 }
 
 // New creates a friends repository bound to the given database.
 func New(db *mongo.Database) *Repository {
 	return &Repository{
-		client:   db.Client(),
-		requests: db.Collection(friendRequestsCollection),
-		friends:  db.Collection(friendshipsCollection),
+		client:    db.Client(),
+		requests:  db.Collection(friendRequestsCollection),
+		friends:   db.Collection(friendshipsCollection),
+		blocks:    db.Collection(blocksCollection),
+		nicknames: db.Collection(contactNicknamesCollection),
 	}
 }
 
@@ -117,6 +127,52 @@ func (r *Repository) EnsureIndexes(ctx context.Context) error {
 		return fmt.Errorf("ensure friendships user_high index: %w", err)
 	}
 
+	_, err = r.blocks.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "blocker_id", Value: 1},
+			{Key: "blocked_id", Value: 1},
+		},
+		Options: options.Index().SetUnique(true).SetName("uniq_blocker_blocked"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure user_blocks unique pair index: %w", err)
+	}
+
+	_, err = r.blocks.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "blocker_id", Value: 1}, {Key: "created_at", Value: -1}},
+		Options: options.Index().SetName("idx_blocks_blocker_created"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure user_blocks blocker index: %w", err)
+	}
+
+	_, err = r.blocks.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "blocked_id", Value: 1}},
+		Options: options.Index().SetName("idx_blocks_blocked"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure user_blocks blocked index: %w", err)
+	}
+
+	_, err = r.nicknames.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "owner_id", Value: 1},
+			{Key: "target_user_id", Value: 1},
+		},
+		Options: options.Index().SetUnique(true).SetName("uniq_owner_target_nickname"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure contact_nicknames unique index: %w", err)
+	}
+
+	_, err = r.nicknames.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "owner_id", Value: 1}},
+		Options: options.Index().SetName("idx_nicknames_owner"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure contact_nicknames owner index: %w", err)
+	}
+
 	return nil
 }
 
@@ -132,6 +188,19 @@ func (r *Repository) FindPending(ctx context.Context, senderID, receiverID bson.
 		"receiver_id": receiverID,
 		"status":      model.StatusPending,
 	})
+}
+
+// FindPending reports whether a pending request exists from sender to receiver.
+// Implements the chat ContactLookup surface without exporting friend-request docs.
+func (r *Repository) FindPendingRequest(ctx context.Context, senderID, receiverID bson.ObjectID) (requestID string, found bool, err error) {
+	req, err := r.FindPending(ctx, senderID, receiverID)
+	if err != nil {
+		return "", false, err
+	}
+	if req == nil {
+		return "", false, nil
+	}
+	return req.ID.Hex(), true, nil
 }
 
 // ListPendingByReceiver returns pending requests received by the user, newest first.
@@ -361,6 +430,275 @@ func (r *Repository) ListFriendUserIDs(ctx context.Context, userID bson.ObjectID
 	}
 	if err := cursor.Err(); err != nil {
 		return nil, fmt.Errorf("iterate friend user ids: %w", err)
+	}
+	return out, nil
+}
+
+// IsBlocked reports whether blockerID has blocked blockedID.
+func (r *Repository) IsBlocked(ctx context.Context, blockerID, blockedID bson.ObjectID) (bool, error) {
+	err := r.blocks.FindOne(ctx, bson.M{"blocker_id": blockerID, "blocked_id": blockedID}).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find block: %w", err)
+	}
+	return true, nil
+}
+
+// IsBlockedEitherWay reports whether either user has blocked the other.
+func (r *Repository) IsBlockedEitherWay(ctx context.Context, userA, userB bson.ObjectID) (bool, error) {
+	err := r.blocks.FindOne(ctx, bson.M{
+		"$or": []bson.M{
+			{"blocker_id": userA, "blocked_id": userB},
+			{"blocker_id": userB, "blocked_id": userA},
+		},
+	}).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find block either way: %w", err)
+	}
+	return true, nil
+}
+
+// FindBlockDirection returns who blocked whom for the pair.
+// blockedByMe is true when actor blocked other; blockedByOther when other blocked actor.
+func (r *Repository) FindBlockDirection(ctx context.Context, actorID, otherID bson.ObjectID) (blockedByMe, blockedByOther bool, err error) {
+	cursor, err := r.blocks.Find(ctx, bson.M{
+		"$or": []bson.M{
+			{"blocker_id": actorID, "blocked_id": otherID},
+			{"blocker_id": otherID, "blocked_id": actorID},
+		},
+	})
+	if err != nil {
+		return false, false, fmt.Errorf("find block direction: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	for cursor.Next(ctx) {
+		var b model.Block
+		if err := cursor.Decode(&b); err != nil {
+			return false, false, fmt.Errorf("decode block: %w", err)
+		}
+		if b.BlockerID == actorID {
+			blockedByMe = true
+		}
+		if b.BlockerID == otherID {
+			blockedByOther = true
+		}
+	}
+	if err := cursor.Err(); err != nil {
+		return false, false, fmt.Errorf("iterate blocks: %w", err)
+	}
+	return blockedByMe, blockedByOther, nil
+}
+
+// CreateBlock inserts a directed block. Caller should cancel friendship/requests separately or via BlockUser.
+func (r *Repository) CreateBlock(ctx context.Context, blockerID, blockedID bson.ObjectID) (*model.Block, error) {
+	now := time.Now().UTC()
+	block := &model.Block{
+		BlockerID: blockerID,
+		BlockedID: blockedID,
+		CreatedAt: now,
+	}
+	result, err := r.blocks.InsertOne(ctx, block)
+	if err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			return nil, ErrDuplicateBlock
+		}
+		return nil, fmt.Errorf("insert block: %w", err)
+	}
+	if oid, ok := result.InsertedID.(bson.ObjectID); ok {
+		block.ID = oid
+	}
+	return block, nil
+}
+
+// DeleteBlock removes a directed block from blockerID → blockedID.
+func (r *Repository) DeleteBlock(ctx context.Context, blockerID, blockedID bson.ObjectID) error {
+	result, err := r.blocks.DeleteOne(ctx, bson.M{"blocker_id": blockerID, "blocked_id": blockedID})
+	if err != nil {
+		return fmt.Errorf("delete block: %w", err)
+	}
+	if result.DeletedCount == 0 {
+		return ErrBlockNotFound
+	}
+	return nil
+}
+
+// ListBlocksByBlocker returns users blocked by blockerID, newest first, with pagination.
+func (r *Repository) ListBlocksByBlocker(ctx context.Context, blockerID bson.ObjectID, limit, offset int64) ([]model.Block, int64, error) {
+	filter := bson.M{"blocker_id": blockerID}
+
+	total, err := r.blocks.CountDocuments(ctx, filter)
+	if err != nil {
+		return nil, 0, fmt.Errorf("count blocks: %w", err)
+	}
+
+	opts := options.Find().
+		SetSort(bson.D{{Key: "created_at", Value: -1}}).
+		SetLimit(limit).
+		SetSkip(offset)
+
+	cursor, err := r.blocks.Find(ctx, filter, opts)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list blocks: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	var items []model.Block
+	for cursor.Next(ctx) {
+		var b model.Block
+		if err := cursor.Decode(&b); err != nil {
+			return nil, 0, fmt.Errorf("decode block: %w", err)
+		}
+		items = append(items, b)
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate blocks: %w", err)
+	}
+	if items == nil {
+		items = []model.Block{}
+	}
+	return items, total, nil
+}
+
+// CancelPendingBetween cancels all pending friend requests between the two users (either direction).
+func (r *Repository) CancelPendingBetween(ctx context.Context, userA, userB bson.ObjectID) error {
+	now := time.Now().UTC()
+	_, err := r.requests.UpdateMany(ctx, bson.M{
+		"status": model.StatusPending,
+		"$or": []bson.M{
+			{"sender_id": userA, "receiver_id": userB},
+			{"sender_id": userB, "receiver_id": userA},
+		},
+	}, bson.M{
+		"$set": bson.M{
+			"status":     model.StatusCancelled,
+			"updated_at": now,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("cancel pending between: %w", err)
+	}
+	return nil
+}
+
+// BlockUser creates a block and tears down friendship + pending requests between the pair.
+func (r *Repository) BlockUser(ctx context.Context, blockerID, blockedID bson.ObjectID) (*model.Block, error) {
+	var created *model.Block
+	err := r.withTransactionOrFallback(ctx, func(txCtx context.Context) error {
+		block, err := r.CreateBlock(txCtx, blockerID, blockedID)
+		if err != nil {
+			return err
+		}
+
+		low, high := model.OrderedUserPair(blockerID, blockedID)
+		if _, err := r.friends.DeleteOne(txCtx, bson.M{"user_low": low, "user_high": high}); err != nil {
+			return fmt.Errorf("delete friendship on block: %w", err)
+		}
+
+		now := time.Now().UTC()
+		if _, err := r.requests.UpdateMany(txCtx, bson.M{
+			"status": model.StatusAccepted,
+			"$or": []bson.M{
+				{"sender_id": blockerID, "receiver_id": blockedID},
+				{"sender_id": blockedID, "receiver_id": blockerID},
+			},
+		}, bson.M{
+			"$set": bson.M{
+				"status":     model.StatusRemoved,
+				"updated_at": now,
+			},
+		}); err != nil {
+			return fmt.Errorf("mark accepted requests removed on block: %w", err)
+		}
+
+		if err := r.CancelPendingBetween(txCtx, blockerID, blockedID); err != nil {
+			return err
+		}
+		created = block
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+// UpsertContactNickname sets or updates the owner's private nickname for target.
+func (r *Repository) UpsertContactNickname(ctx context.Context, ownerID, targetID bson.ObjectID, nickname string) error {
+	now := time.Now().UTC()
+	_, err := r.nicknames.UpdateOne(ctx,
+		bson.M{"owner_id": ownerID, "target_user_id": targetID},
+		bson.M{
+			"$set": bson.M{
+				"nickname":   nickname,
+				"updated_at": now,
+			},
+			"$setOnInsert": bson.M{
+				"owner_id":       ownerID,
+				"target_user_id": targetID,
+			},
+		},
+		options.UpdateOne().SetUpsert(true),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert contact nickname: %w", err)
+	}
+	return nil
+}
+
+// DeleteContactNickname removes the owner's nickname for target.
+func (r *Repository) DeleteContactNickname(ctx context.Context, ownerID, targetID bson.ObjectID) error {
+	_, err := r.nicknames.DeleteOne(ctx, bson.M{"owner_id": ownerID, "target_user_id": targetID})
+	if err != nil {
+		return fmt.Errorf("delete contact nickname: %w", err)
+	}
+	return nil
+}
+
+// GetContactNickname returns the nickname string if set, or empty.
+func (r *Repository) GetContactNickname(ctx context.Context, ownerID, targetID bson.ObjectID) (string, error) {
+	var doc model.ContactNickname
+	err := r.nicknames.FindOne(ctx, bson.M{"owner_id": ownerID, "target_user_id": targetID}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get contact nickname: %w", err)
+	}
+	return doc.Nickname, nil
+}
+
+// NicknamesAmong returns owner→target nicknames for the given target IDs (one query).
+func (r *Repository) NicknamesAmong(ctx context.Context, ownerID bson.ObjectID, targetIDs []bson.ObjectID) (map[string]string, error) {
+	out := make(map[string]string, len(targetIDs))
+	if len(targetIDs) == 0 {
+		return out, nil
+	}
+	cursor, err := r.nicknames.Find(ctx, bson.M{
+		"owner_id":       ownerID,
+		"target_user_id": bson.M{"$in": targetIDs},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("find contact nicknames: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	for cursor.Next(ctx) {
+		var doc model.ContactNickname
+		if err := cursor.Decode(&doc); err != nil {
+			return nil, fmt.Errorf("decode contact nickname: %w", err)
+		}
+		if doc.Nickname != "" {
+			out[doc.TargetUserID.Hex()] = doc.Nickname
+		}
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate contact nicknames: %w", err)
 	}
 	return out, nil
 }

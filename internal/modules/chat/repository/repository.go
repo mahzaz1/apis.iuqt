@@ -938,8 +938,8 @@ func (r *Repository) SearchMessagesInConversation(
 ) ([]model.Message, error) {
 	escaped := regexp.QuoteMeta(query)
 	filter := bson.M{
-		"conversation_id": conversationID,
-		"deleted_for":     bson.M{"$nin": []bson.ObjectID{viewerID}},
+		"conversation_id":         conversationID,
+		"deleted_for":             bson.M{"$nin": []bson.ObjectID{viewerID}},
 		"deleted_for_everyone_at": bson.M{"$exists": false},
 		"message_type":            model.MessageTypeText,
 		"content": bson.M{
@@ -1089,6 +1089,44 @@ func (r *Repository) MarkMessagesDeletedForUser(
 	return nil
 }
 
+// ErrMessageNotFound is returned when a message mutation target cannot be updated.
+var ErrMessageNotFound = errors.New("message not found")
+
+// UpdateMessageContent sets a new text body on the sender's own message and stamps edited_at.
+// Returns ErrMessageNotFound when the message is missing, not owned, not text, or deleted for everyone.
+func (r *Repository) UpdateMessageContent(
+	ctx context.Context,
+	conversationID, messageID, senderID bson.ObjectID,
+	content string,
+	editedAt time.Time,
+) (*model.Message, error) {
+	editedAt = editedAt.UTC()
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	var updated model.Message
+	// Enforce the same 5-minute window at write time to close races with the service check.
+	err := r.messages.FindOneAndUpdate(ctx, bson.M{
+		"_id":                     messageID,
+		"conversation_id":         conversationID,
+		"sender_id":               senderID,
+		"message_type":            model.MessageTypeText,
+		"deleted_for_everyone_at": bson.M{"$exists": false},
+		"created_at":              bson.M{"$gte": editedAt.Add(-5 * time.Minute)},
+	}, bson.M{
+		"$set": bson.M{
+			"content":    content,
+			"edited_at":  editedAt,
+			"updated_at": editedAt,
+		},
+	}, opts).Decode(&updated)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrMessageNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("update message content: %w", err)
+	}
+	return &updated, nil
+}
+
 // MarkMessagesDeletedForEveryone tombstones the sender's messages for all participants.
 // Clears content/media so previews and media ACL cannot leak the original body.
 // Only documents with matching sender_id are updated (caller must validate ownership).
@@ -1108,9 +1146,9 @@ func (r *Repository) MarkMessagesDeletedForEveryone(
 		"sender_id":       senderID,
 	}, bson.M{
 		"$set": bson.M{
-			"content":                  "",
-			"deleted_for_everyone_at":  deletedAt,
-			"updated_at":               deletedAt,
+			"content":                 "",
+			"deleted_for_everyone_at": deletedAt,
+			"updated_at":              deletedAt,
 		},
 		"$unset": bson.M{
 			"media_id":         "",

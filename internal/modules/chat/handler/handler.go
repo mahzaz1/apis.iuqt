@@ -52,6 +52,10 @@ type deleteMessagesBody struct {
 	ForEveryone bool     `json:"for_everyone"`
 }
 
+type editMessageBody struct {
+	Content string `json:"content"`
+}
+
 type createGroupBody struct {
 	Name         string   `json:"name"`
 	Description  string   `json:"description"`
@@ -95,6 +99,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/media", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMediaMessage)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/read", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.MarkRead)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/delete", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.DeleteMessages)))
+	mux.Handle("PATCH /api/v1/chat/conversations/{conversation_id}/messages/{message_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.EditMessage)))
 	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.DeleteConversation)))
 	mux.Handle("GET /api/v1/chat/unread-count", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetUnreadCount)))
 
@@ -406,6 +411,32 @@ func (h *Handler) MarkRead(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, result)
 }
 
+// EditMessage updates the caller's own text message and notifies participants.
+func (h *Handler) EditMessage(w http.ResponseWriter, r *http.Request) {
+	senderID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req editMessageBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	result, err := h.service.EditMessage(r.Context(), service.EditMessageInput{
+		SenderID:       senderID,
+		ConversationID: r.PathValue("conversation_id"),
+		MessageID:      r.PathValue("message_id"),
+		Content:        req.Content,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyMessageEdited(result)
+	utils.JSON(w, http.StatusOK, result.MessageResponse)
+}
+
 // DeleteMessages hides messages for the caller (delete for me), or deletes the
 // caller's own messages for everyone when for_everyone is true.
 func (h *Handler) DeleteMessages(w http.ResponseWriter, r *http.Request) {
@@ -684,6 +715,33 @@ func (h *Handler) SetMyGroupNickname(w http.ResponseWriter, r *http.Request) {
 	}
 	h.notifyGroupEvent(appws.EventGroupUpdated, result, nil)
 	utils.JSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) notifyMessageEdited(result *service.EditMessageResult) {
+	if h.hub == nil || result == nil || result.MessageResponse == nil {
+		return
+	}
+	env, err := appws.NewDataEnvelope(appws.EventMessageEdited, result.MessageResponse)
+	if err != nil {
+		return
+	}
+	payload, err := appws.EncodeEnvelope(env)
+	if err != nil {
+		return
+	}
+	notified := map[string]struct{}{}
+	for _, raw := range result.ParticipantIDs {
+		if raw == "" {
+			continue
+		}
+		if _, ok := notified[raw]; ok {
+			continue
+		}
+		if oid, err := bson.ObjectIDFromHex(raw); err == nil {
+			_ = h.hub.SendToUser(oid, payload)
+			notified[raw] = struct{}{}
+		}
+	}
 }
 
 func (h *Handler) notifyMessageDeleted(result *service.DeleteMessagesResult) {

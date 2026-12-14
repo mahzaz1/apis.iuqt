@@ -143,6 +143,9 @@ func (f *fakeChatStore) MarkMessagesDeletedForUser(ctx context.Context, conversa
 func (f *fakeChatStore) MarkMessagesDeletedForEveryone(ctx context.Context, conversationID, senderID bson.ObjectID, messageIDs []bson.ObjectID, deletedAt time.Time) error {
 	return nil
 }
+func (f *fakeChatStore) UpdateMessageContent(ctx context.Context, conversationID, messageID, senderID bson.ObjectID, content string, editedAt time.Time) (*model.Message, error) {
+	return nil, errors.New("not implemented")
+}
 func (f *fakeChatStore) MarkAllMessagesDeletedForUser(ctx context.Context, conversationID, userID bson.ObjectID, deletedAt time.Time) error {
 	return nil
 }

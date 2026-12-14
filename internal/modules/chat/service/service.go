@@ -36,6 +36,8 @@ const (
 	maxReadMessageIDs         = 100
 	maxDeleteMessageIDs       = 100
 	messageCursorSeparator    = "|"
+	// messageEditWindow is how long after send a text message may still be edited.
+	messageEditWindow = 5 * time.Minute
 	// maxAudioDurationSeconds caps optional voice-note duration metadata.
 	maxAudioDurationSeconds = 600
 )
@@ -90,6 +92,7 @@ type ChatStore interface {
 	MarkGroupReceiptsRead(ctx context.Context, conversationID, readerID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error)
 	MarkMessagesDeletedForUser(ctx context.Context, conversationID, userID bson.ObjectID, messageIDs []bson.ObjectID, deletedAt time.Time) error
 	MarkMessagesDeletedForEveryone(ctx context.Context, conversationID, senderID bson.ObjectID, messageIDs []bson.ObjectID, deletedAt time.Time) error
+	UpdateMessageContent(ctx context.Context, conversationID, messageID, senderID bson.ObjectID, content string, editedAt time.Time) (*model.Message, error)
 	MarkAllMessagesDeletedForUser(ctx context.Context, conversationID, userID bson.ObjectID, deletedAt time.Time) error
 	HideConversationForUser(ctx context.Context, conversationID, userID bson.ObjectID) error
 	ClearConversationHiddenForUsers(ctx context.Context, conversationID bson.ObjectID, userIDs []bson.ObjectID) error
@@ -245,9 +248,12 @@ type MessageResponse struct {
 	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
 	Status           string               `json:"status"`
 	// Deleted is true when the sender removed this message for everyone (tombstone).
-	Deleted   bool      `json:"deleted"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Deleted bool `json:"deleted"`
+	// Edited is true when the sender changed the text content after send.
+	Edited    bool       `json:"edited"`
+	EditedAt  *time.Time `json:"edited_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
 }
 
 // SendTextMessage saves a text message in a private or group conversation.
@@ -705,6 +711,90 @@ func messageDeletedForEveryone(msg model.Message) bool {
 	return msg.DeletedForEveryoneAt != nil
 }
 
+// EditMessageInput is the authenticated edit-own-text-message command.
+type EditMessageInput struct {
+	SenderID       bson.ObjectID
+	ConversationID string
+	MessageID      string
+	Content        string
+}
+
+// EditMessageResult is the edited message plus participants to notify over the socket.
+type EditMessageResult struct {
+	*MessageResponse
+	ParticipantIDs []string `json:"-"`
+}
+
+// EditMessage updates the content of a text message owned by the caller.
+// Media messages and delete-for-everyone tombstones cannot be edited.
+func (s *Service) EditMessage(ctx context.Context, in EditMessageInput) (*EditMessageResult, error) {
+	conversationID, err := parseObjectID(in.ConversationID, "conversation_id")
+	if err != nil {
+		return nil, err
+	}
+	messageID, err := parseObjectID(in.MessageID, "message_id")
+	if err != nil {
+		return nil, err
+	}
+	content, err := normalizeMessageContent(in.Content)
+	if err != nil {
+		return nil, err
+	}
+
+	conv, err := s.chat.FindConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if err := authorizeSendableConversation(conv, in.SenderID); err != nil {
+		return nil, err
+	}
+
+	messages, err := s.chat.FindMessagesByIDs(ctx, []bson.ObjectID{messageID})
+	if err != nil {
+		return nil, err
+	}
+	if len(messages) == 0 {
+		return nil, ErrMessageNotFound
+	}
+	msg := messages[0]
+	if msg.ConversationID != conversationID {
+		return nil, fmt.Errorf("%w: message does not belong to this conversation", ErrInvalidInput)
+	}
+	if msg.SenderID != in.SenderID {
+		return nil, fmt.Errorf("%w: only your own messages can be edited", ErrForbidden)
+	}
+	if messageDeletedForEveryone(msg) || messageDeletedFor(msg, in.SenderID) {
+		return nil, ErrMessageNotFound
+	}
+	if msg.MessageType != model.MessageTypeText {
+		return nil, fmt.Errorf("%w: only text messages can be edited", ErrInvalidInput)
+	}
+	editedAt := time.Now().UTC()
+	if editedAt.Sub(msg.CreatedAt.UTC()) > messageEditWindow {
+		return nil, fmt.Errorf("%w: messages can only be edited within 5 minutes", ErrForbidden)
+	}
+
+	updated, err := s.chat.UpdateMessageContent(ctx, conversationID, messageID, in.SenderID, content, editedAt)
+	if err != nil {
+		if errors.Is(err, chatrepo.ErrMessageNotFound) {
+			return nil, ErrMessageNotFound
+		}
+		return nil, err
+	}
+	resp, err := s.messageResponseWithSender(ctx, updated, conv)
+	if err != nil {
+		return nil, err
+	}
+	participants := make([]string, 0, len(conv.Participants))
+	for _, id := range conv.Participants {
+		participants = append(participants, id.Hex())
+	}
+	return &EditMessageResult{
+		MessageResponse: resp,
+		ParticipantIDs:  participants,
+	}, nil
+}
+
 // DeleteConversationResult is returned after a chat is hidden for the caller only.
 type DeleteConversationResult struct {
 	ConversationID string    `json:"conversation_id"`
@@ -1069,8 +1159,11 @@ type LastMessageSummary struct {
 	// Group messages keep the stored message status (usually sent).
 	Status string `json:"status,omitempty"`
 	// Deleted is true when the last message was removed for everyone.
-	Deleted   bool      `json:"deleted,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	Deleted bool `json:"deleted,omitempty"`
+	// Edited is true when the last message text was edited by the sender.
+	Edited    bool       `json:"edited,omitempty"`
+	EditedAt  *time.Time `json:"edited_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 // ConversationListItem is one conversation in the authenticated user's inbox list.
@@ -1440,6 +1533,9 @@ func toLastMessageSummary(msg *model.Message, usersByID ...map[string]*authmodel
 		summary.DurationSeconds = nil
 		summary.ReplyToMessageID = nil
 		summary.ReplyTo = nil
+	} else if msg.EditedAt != nil {
+		summary.Edited = true
+		summary.EditedAt = msg.EditedAt
 	}
 	var user *authmodel.User
 	if len(usersByID) > 0 && usersByID[0] != nil {
@@ -1467,9 +1563,12 @@ type HistoryMessageItem struct {
 	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
 	Status           string               `json:"status"`
 	// Deleted is true when the sender removed this message for everyone.
-	Deleted   bool      `json:"deleted"`
-	CreatedAt time.Time `json:"created_at"`
-	Cursor    string    `json:"cursor"`
+	Deleted bool `json:"deleted"`
+	// Edited is true when the sender changed the text content after send.
+	Edited    bool       `json:"edited"`
+	EditedAt  *time.Time `json:"edited_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	Cursor    string     `json:"cursor"`
 }
 
 // MessageHistoryResponse is a cursor-paginated message history page.
@@ -2388,6 +2487,10 @@ func toHistoryMessageItem(msg model.Message) HistoryMessageItem {
 		item.ReplyTo = nil
 		return item
 	}
+	if msg.EditedAt != nil {
+		item.Edited = true
+		item.EditedAt = msg.EditedAt
+	}
 	if item.MediaID != nil {
 		item.URL = mediaURLString(*item.MediaID)
 	}
@@ -2553,6 +2656,10 @@ func toMessageResponse(msg *model.Message) *MessageResponse {
 		resp.ReplyToMessageID = nil
 		resp.ReplyTo = nil
 		return resp
+	}
+	if msg.EditedAt != nil {
+		resp.Edited = true
+		resp.EditedAt = msg.EditedAt
 	}
 	if resp.MediaID != nil {
 		resp.URL = mediaURLString(*resp.MediaID)

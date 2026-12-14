@@ -19,6 +19,8 @@ const (
 	// EventMessageDeleted: delete-for-me goes only to the deleting user.
 	// Delete-for-everyone (data.for_everyone=true) is pushed to all participants.
 	EventMessageDeleted = "message.deleted"
+	// EventMessageEdited is pushed to all conversation participants when a sender edits text.
+	EventMessageEdited = "message.edited"
 	// EventConversationDeleted is pushed only to the user who hid/deleted a chat for themselves.
 	EventConversationDeleted = "conversation.deleted"
 	EventPresenceUpdate      = "presence.update"

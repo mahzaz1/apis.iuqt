@@ -85,6 +85,18 @@ type RelationEvent struct {
 	Friend     *FriendCard  `json:"friend,omitempty"`
 }
 
+// ContactNicknameUpdated notifies only the owner that their private label for
+// targetID changed (or was cleared when nickname is nil). Other users never see it.
+func (s *Social) ContactNicknameUpdated(ownerID, targetID bson.ObjectID, nickname *string) {
+	if s == nil || ownerID.IsZero() || targetID.IsZero() {
+		return
+	}
+	s.send(ownerID, appws.EventContactNicknameUpdated, map[string]any{
+		"user_id":  targetID.Hex(),
+		"nickname": nickname,
+	})
+}
+
 // ProfileUpdated notifies friends and chat peers. Private account fields are omitted.
 func (s *Social) ProfileUpdated(ctx context.Context, userID bson.ObjectID, username, displayName, profileImage *string) {
 	if s == nil || userID.IsZero() {

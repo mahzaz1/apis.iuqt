@@ -39,6 +39,8 @@ const (
 	EventFriendRemoved          = "friend.removed"
 	EventFriendBlocked          = "friend.blocked"
 	EventFriendUnblocked        = "friend.unblocked"
+	// EventContactNicknameUpdated is private to the owner (only they see the nickname).
+	EventContactNicknameUpdated = "contact.nickname_updated"
 
 	EventCallIncoming                = "call.incoming"
 	EventCallRinging                 = "call.ringing"

@@ -258,6 +258,7 @@ func (h *Handler) SetNickname(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	h.notifyContactNickname(userID, result)
 	utils.JSON(w, http.StatusOK, result)
 }
 
@@ -269,10 +270,12 @@ func (h *Handler) ClearNickname(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.service.ClearContactNickname(r.Context(), userID, r.PathValue("user_id")); err != nil {
+	targetRaw := r.PathValue("user_id")
+	if err := h.service.ClearContactNickname(r.Context(), userID, targetRaw); err != nil {
 		writeServiceError(w, err)
 		return
 	}
+	h.notifyContactNickname(userID, &service.NicknameResponse{UserID: targetRaw, Nickname: nil})
 	utils.JSON(w, http.StatusOK, map[string]string{"message": "nickname cleared"})
 }
 
@@ -357,6 +360,17 @@ func (h *Handler) notifyRequestClosed(result *service.FriendRequestResponse, can
 		return
 	}
 	h.realtime.RequestRejected(senderID, receiverID, result.ID)
+}
+
+func (h *Handler) notifyContactNickname(ownerID bson.ObjectID, result *service.NicknameResponse) {
+	if h == nil || h.realtime == nil || result == nil {
+		return
+	}
+	targetID, err := bson.ObjectIDFromHex(result.UserID)
+	if err != nil {
+		return
+	}
+	h.realtime.ContactNicknameUpdated(ownerID, targetID, result.Nickname)
 }
 
 func decodeJSON(r *http.Request, dst any) error {

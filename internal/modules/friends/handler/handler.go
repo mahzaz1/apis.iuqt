@@ -8,18 +8,30 @@ import (
 	"apis.iuqt/internal/middleware"
 	"apis.iuqt/internal/modules/auth/token"
 	"apis.iuqt/internal/modules/friends/service"
+	"apis.iuqt/internal/realtime"
 	"apis.iuqt/pkg/utils"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Handler holds HTTP handlers for friendship endpoints.
 type Handler struct {
-	service *service.Service
-	tokens  *token.Manager
+	service  *service.Service
+	tokens   *token.Manager
+	realtime *realtime.Social
 }
 
 // New creates a friends HTTP handler.
 func New(svc *service.Service, tokens *token.Manager) *Handler {
 	return &Handler{service: svc, tokens: tokens}
+}
+
+// SetRealtime attaches live friendship notifications. Nil leaves HTTP behavior unchanged.
+func (h *Handler) SetRealtime(rt *realtime.Social) {
+	if h == nil {
+		return
+	}
+	h.realtime = rt
 }
 
 type sendRequestBody struct {
@@ -76,6 +88,11 @@ func (h *Handler) SendRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.realtime != nil {
+		if receiverID, err := bson.ObjectIDFromHex(result.ReceiverID); err == nil {
+			h.realtime.RequestReceived(r.Context(), senderID, receiverID, result.ID, result.CreatedAt)
+		}
+	}
 	utils.JSON(w, http.StatusCreated, result)
 }
 
@@ -124,6 +141,11 @@ func (h *Handler) AcceptRequest(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	if h.realtime != nil {
+		if senderID, err := bson.ObjectIDFromHex(result.SenderID); err == nil {
+			h.realtime.RequestAccepted(r.Context(), senderID, userID, result.ID)
+		}
+	}
 	utils.JSON(w, http.StatusOK, result)
 }
 
@@ -140,6 +162,7 @@ func (h *Handler) RejectRequest(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	h.notifyRequestClosed(result, false)
 	utils.JSON(w, http.StatusOK, result)
 }
 
@@ -156,6 +179,7 @@ func (h *Handler) CancelRequest(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	h.notifyRequestClosed(result, true)
 	utils.JSON(w, http.StatusOK, result)
 }
 
@@ -184,9 +208,17 @@ func (h *Handler) RemoveFriend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.service.RemoveFriend(r.Context(), userID, r.PathValue("user_id")); err != nil {
+	otherID, err := bson.ObjectIDFromHex(r.PathValue("user_id"))
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, "user_id must be a valid ObjectID")
+		return
+	}
+	if err := h.service.RemoveFriend(r.Context(), userID, otherID.Hex()); err != nil {
 		writeServiceError(w, err)
 		return
+	}
+	if h.realtime != nil {
+		h.realtime.FriendRemoved(userID, otherID)
 	}
 	utils.JSON(w, http.StatusOK, map[string]string{"message": "friendship removed"})
 }
@@ -263,6 +295,11 @@ func (h *Handler) BlockUser(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	if h.realtime != nil {
+		if blockedID, err := bson.ObjectIDFromHex(result.ID); err == nil {
+			h.realtime.Blocked(userID, blockedID)
+		}
+	}
 	utils.JSON(w, http.StatusCreated, result)
 }
 
@@ -274,9 +311,17 @@ func (h *Handler) UnblockUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.service.UnblockUser(r.Context(), userID, r.PathValue("user_id")); err != nil {
+	otherID, err := bson.ObjectIDFromHex(r.PathValue("user_id"))
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, "user_id must be a valid ObjectID")
+		return
+	}
+	if err := h.service.UnblockUser(r.Context(), userID, otherID.Hex()); err != nil {
 		writeServiceError(w, err)
 		return
+	}
+	if h.realtime != nil {
+		h.realtime.Unblocked(r.Context(), userID, otherID)
 	}
 	utils.JSON(w, http.StatusOK, map[string]string{"message": "user unblocked"})
 }
@@ -296,6 +341,22 @@ func (h *Handler) ListBlocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	utils.JSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) notifyRequestClosed(result *service.FriendRequestResponse, cancelled bool) {
+	if h == nil || h.realtime == nil || result == nil {
+		return
+	}
+	senderID, err1 := bson.ObjectIDFromHex(result.SenderID)
+	receiverID, err2 := bson.ObjectIDFromHex(result.ReceiverID)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	if cancelled {
+		h.realtime.RequestCancelled(senderID, receiverID, result.ID)
+		return
+	}
+	h.realtime.RequestRejected(senderID, receiverID, result.ID)
 }
 
 func decodeJSON(r *http.Request, dst any) error {

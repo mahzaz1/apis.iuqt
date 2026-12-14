@@ -43,10 +43,12 @@ import (
 	usershandler "apis.iuqt/internal/modules/users/handler"
 	usersservice "apis.iuqt/internal/modules/users/service"
 	"apis.iuqt/internal/presence"
+	"apis.iuqt/internal/realtime"
 	"apis.iuqt/internal/routes"
 	appws "apis.iuqt/internal/websocket"
 
 	"github.com/google/uuid"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func main() {
@@ -112,7 +114,7 @@ func run() error {
 	mediaRepo := mediarepo.New(mongoDB.Database)
 	callsRepo := liverepo.New(mongoDB.Database)
 	devicesRepo := devicesrepo.New(mongoDB.Database)
-	indexCtx, indexCancel := context.WithTimeout(ctx, 10*time.Second)
+	indexCtx, indexCancel := context.WithTimeout(ctx, 45*time.Second)
 	defer indexCancel()
 	if err := repo.EnsureIndexes(indexCtx); err != nil {
 		return fmt.Errorf("auth indexes: %w", err)
@@ -184,6 +186,21 @@ func run() error {
 	chatSvc := chatservice.New(chatRepo, repo, onlineStatus, mediaRepo, friendsRepo)
 	chatHub.SetPresenceObserver(appws.NewPresenceFanout(repo, friendsRepo, chatHub))
 	chatHTTP := chathandler.New(chatSvc, tokenManager, chatHub)
+	social := realtime.NewSocial(func(userID bson.ObjectID, eventType string, data any) {
+		env, err := appws.NewDataEnvelope(eventType, data)
+		if err != nil {
+			fmt.Printf("realtime encode %s: %v\n", eventType, err)
+			return
+		}
+		payload, err := appws.EncodeEnvelope(env)
+		if err != nil {
+			fmt.Printf("realtime encode %s: %v\n", eventType, err)
+			return
+		}
+		chatHub.SendToUser(userID, payload)
+	}, friendsRepo, repo, chatRepo)
+	friendsHTTP.SetRealtime(social)
+	usersHTTP.SetRealtime(social)
 	fmt.Printf("Media local storage ready (dir=%s max_upload_bytes=%d)\n", cfg.MediaUploadDir, cfg.MediaMaxUploadBytes)
 
 	var mediaRoom liveservice.MediaRoom

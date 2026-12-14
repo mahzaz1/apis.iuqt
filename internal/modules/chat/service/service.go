@@ -89,6 +89,7 @@ type ChatStore interface {
 	MarkMessagesRead(ctx context.Context, conversationID, receiverID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error)
 	MarkGroupReceiptsRead(ctx context.Context, conversationID, readerID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error)
 	MarkMessagesDeletedForUser(ctx context.Context, conversationID, userID bson.ObjectID, messageIDs []bson.ObjectID, deletedAt time.Time) error
+	MarkMessagesDeletedForEveryone(ctx context.Context, conversationID, senderID bson.ObjectID, messageIDs []bson.ObjectID, deletedAt time.Time) error
 	MarkAllMessagesDeletedForUser(ctx context.Context, conversationID, userID bson.ObjectID, deletedAt time.Time) error
 	HideConversationForUser(ctx context.Context, conversationID, userID bson.ObjectID) error
 	ClearConversationHiddenForUsers(ctx context.Context, conversationID bson.ObjectID, userIDs []bson.ObjectID) error
@@ -243,8 +244,10 @@ type MessageResponse struct {
 	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
 	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
 	Status           string               `json:"status"`
-	CreatedAt        time.Time            `json:"created_at"`
-	UpdatedAt        time.Time            `json:"updated_at"`
+	// Deleted is true when the sender removed this message for everyone (tombstone).
+	Deleted   bool      `json:"deleted"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // SendTextMessage saves a text message in a private or group conversation.
@@ -577,25 +580,30 @@ type MarkReadInput struct {
 	MessageIDs     []string
 }
 
-// DeleteMessagesInput is the authenticated delete-for-me command (single or batch).
+// DeleteMessagesInput is the authenticated delete command (for me or for everyone).
 type DeleteMessagesInput struct {
 	UserID         bson.ObjectID
 	ConversationID string
 	MessageIDs     []string
+	// ForEveryone deletes the caller's own messages for all participants (tombstone).
+	ForEveryone bool
 }
 
-// DeleteMessagesResult is returned after messages are hidden for the caller only.
+// DeleteMessagesResult is returned after delete-for-me or delete-for-everyone.
 type DeleteMessagesResult struct {
 	ConversationID string    `json:"conversation_id"`
 	MessageIDs     []string  `json:"message_ids"`
 	DeletedAt      time.Time `json:"deleted_at"`
 	UserID         string    `json:"user_id"`
+	ForEveryone    bool      `json:"for_everyone"`
+	// ParticipantIDs are conversation participants to notify (for_everyone only).
+	ParticipantIDs []string `json:"-"`
 }
 
-// DeleteMessagesForMe hides messages for the authenticated user only.
-// Other participants keep seeing the messages until they delete them themselves.
-// Idempotent: already-deleted IDs for this user still succeed.
-func (s *Service) DeleteMessagesForMe(ctx context.Context, in DeleteMessagesInput) (*DeleteMessagesResult, error) {
+// DeleteMessages hides messages for the caller only, or deletes the caller's own
+// messages for everyone when ForEveryone is true.
+// Idempotent for both modes.
+func (s *Service) DeleteMessages(ctx context.Context, in DeleteMessagesInput) (*DeleteMessagesResult, error) {
 	conversationID, err := parseObjectID(in.ConversationID, "conversation_id")
 	if err != nil {
 		return nil, err
@@ -632,13 +640,34 @@ func (s *Service) DeleteMessagesForMe(ctx context.Context, in DeleteMessagesInpu
 	}
 
 	deletedAt := time.Now().UTC()
-	if err := s.chat.MarkMessagesDeletedForUser(ctx, conversationID, in.UserID, messageIDs, deletedAt); err != nil {
-		return nil, err
-	}
-
 	ids := make([]string, 0, len(messageIDs))
 	for _, id := range messageIDs {
 		ids = append(ids, id.Hex())
+	}
+
+	if in.ForEveryone {
+		if err := validateMessagesOwnedBySender(in.UserID, messages); err != nil {
+			return nil, err
+		}
+		if err := s.chat.MarkMessagesDeletedForEveryone(ctx, conversationID, in.UserID, messageIDs, deletedAt); err != nil {
+			return nil, err
+		}
+		participants := make([]string, 0, len(conv.Participants))
+		for _, id := range conv.Participants {
+			participants = append(participants, id.Hex())
+		}
+		return &DeleteMessagesResult{
+			ConversationID: conversationID.Hex(),
+			MessageIDs:     ids,
+			DeletedAt:      deletedAt,
+			UserID:         in.UserID.Hex(),
+			ForEveryone:    true,
+			ParticipantIDs: participants,
+		}, nil
+	}
+
+	if err := s.chat.MarkMessagesDeletedForUser(ctx, conversationID, in.UserID, messageIDs, deletedAt); err != nil {
+		return nil, err
 	}
 	return &DeleteMessagesResult{
 		ConversationID: conversationID.Hex(),
@@ -648,6 +677,12 @@ func (s *Service) DeleteMessagesForMe(ctx context.Context, in DeleteMessagesInpu
 	}, nil
 }
 
+// DeleteMessagesForMe is kept for older call sites; prefer DeleteMessages.
+func (s *Service) DeleteMessagesForMe(ctx context.Context, in DeleteMessagesInput) (*DeleteMessagesResult, error) {
+	in.ForEveryone = false
+	return s.DeleteMessages(ctx, in)
+}
+
 func validateMessagesForDelete(conversationID bson.ObjectID, messages []model.Message) error {
 	for _, msg := range messages {
 		if msg.ConversationID != conversationID {
@@ -655,6 +690,19 @@ func validateMessagesForDelete(conversationID bson.ObjectID, messages []model.Me
 		}
 	}
 	return nil
+}
+
+func validateMessagesOwnedBySender(senderID bson.ObjectID, messages []model.Message) error {
+	for _, msg := range messages {
+		if msg.SenderID != senderID {
+			return fmt.Errorf("%w: only your own messages can be deleted for everyone", ErrForbidden)
+		}
+	}
+	return nil
+}
+
+func messageDeletedForEveryone(msg model.Message) bool {
+	return msg.DeletedForEveryoneAt != nil
 }
 
 // DeleteConversationResult is returned after a chat is hidden for the caller only.
@@ -1019,7 +1067,9 @@ type LastMessageSummary struct {
 	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
 	// Status is delivery state for private messages (sent/delivered/read).
 	// Group messages keep the stored message status (usually sent).
-	Status    string    `json:"status,omitempty"`
+	Status string `json:"status,omitempty"`
+	// Deleted is true when the last message was removed for everyone.
+	Deleted   bool      `json:"deleted,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -1383,6 +1433,14 @@ func toLastMessageSummary(msg *model.Message, usersByID ...map[string]*authmodel
 		Status:           status,
 		CreatedAt:        msg.CreatedAt,
 	}
+	if messageDeletedForEveryone(*msg) {
+		summary.Deleted = true
+		summary.Content = ""
+		summary.MediaID = nil
+		summary.DurationSeconds = nil
+		summary.ReplyToMessageID = nil
+		summary.ReplyTo = nil
+	}
 	var user *authmodel.User
 	if len(usersByID) > 0 && usersByID[0] != nil {
 		user = usersByID[0][msg.SenderID.Hex()]
@@ -1408,8 +1466,10 @@ type HistoryMessageItem struct {
 	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
 	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
 	Status           string               `json:"status"`
-	CreatedAt        time.Time            `json:"created_at"`
-	Cursor           string               `json:"cursor"`
+	// Deleted is true when the sender removed this message for everyone.
+	Deleted   bool      `json:"deleted"`
+	CreatedAt time.Time `json:"created_at"`
+	Cursor    string    `json:"cursor"`
 }
 
 // MessageHistoryResponse is a cursor-paginated message history page.
@@ -1967,6 +2027,7 @@ func (s *Service) resolveReplyToMessageID(
 	if messageDeletedFor(target, senderID) {
 		return nil, ErrMessageNotFound
 	}
+	// Replies to delete-for-everyone tombstones are allowed (quote shows as deleted).
 	return &replyID, nil
 }
 
@@ -2095,13 +2156,12 @@ func (s *Service) attachHistoryReplies(ctx context.Context, viewerID bson.Object
 	if err != nil {
 		return err
 	}
-	_ = viewerID
 	for i := range items {
 		if items[i].ReplyToMessageID == nil {
 			continue
 		}
 		msg, ok := byID[*items[i].ReplyToMessageID]
-		if !ok {
+		if !ok || messageDeletedFor(msg, viewerID) {
 			items[i].ReplyTo = &MessageReplyPreview{
 				MessageID: *items[i].ReplyToMessageID,
 				Deleted:   true,
@@ -2127,6 +2187,14 @@ func (s *Service) buildReplyPreview(ctx context.Context, viewerID bson.ObjectID,
 		return &MessageReplyPreview{MessageID: replyToID, Deleted: true}, nil
 	}
 	msg := messages[0]
+	if messageDeletedForEveryone(msg) || messageDeletedFor(msg, viewerID) {
+		return &MessageReplyPreview{
+			MessageID:   replyToID,
+			SenderID:    msg.SenderID.Hex(),
+			MessageType: msg.MessageType,
+			Deleted:     true,
+		}, nil
+	}
 	var user *authmodel.User
 	if s.users != nil {
 		user, err = s.users.FindByID(ctx, msg.SenderID)
@@ -2138,6 +2206,15 @@ func (s *Service) buildReplyPreview(ctx context.Context, viewerID bson.ObjectID,
 }
 
 func replyPreviewFromMessage(msg model.Message, user *authmodel.User) *MessageReplyPreview {
+	if messageDeletedForEveryone(msg) {
+		return &MessageReplyPreview{
+			MessageID:   msg.ID.Hex(),
+			SenderID:    msg.SenderID.Hex(),
+			Sender:      toMessageSender(msg.SenderID, user),
+			MessageType: msg.MessageType,
+			Deleted:     true,
+		}
+	}
 	preview := &MessageReplyPreview{
 		MessageID:   msg.ID.Hex(),
 		SenderID:    msg.SenderID.Hex(),
@@ -2301,6 +2378,16 @@ func toHistoryMessageItem(msg model.Message) HistoryMessageItem {
 	if !msg.ReceiverID.IsZero() {
 		item.ReceiverID = msg.ReceiverID.Hex()
 	}
+	if messageDeletedForEveryone(msg) {
+		item.Deleted = true
+		item.Content = ""
+		item.MediaID = nil
+		item.URL = nil
+		item.DurationSeconds = nil
+		item.ReplyToMessageID = nil
+		item.ReplyTo = nil
+		return item
+	}
 	if item.MediaID != nil {
 		item.URL = mediaURLString(*item.MediaID)
 	}
@@ -2456,6 +2543,16 @@ func toMessageResponse(msg *model.Message) *MessageResponse {
 	}
 	if !msg.ReceiverID.IsZero() {
 		resp.ReceiverID = msg.ReceiverID.Hex()
+	}
+	if messageDeletedForEveryone(*msg) {
+		resp.Deleted = true
+		resp.Content = ""
+		resp.MediaID = nil
+		resp.URL = nil
+		resp.DurationSeconds = nil
+		resp.ReplyToMessageID = nil
+		resp.ReplyTo = nil
+		return resp
 	}
 	if resp.MediaID != nil {
 		resp.URL = mediaURLString(*resp.MediaID)

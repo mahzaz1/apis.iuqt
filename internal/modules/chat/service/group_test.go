@@ -446,3 +446,41 @@ func TestConversationGroupHelpers(t *testing.T) {
 		t.Fatal("expected inactive group")
 	}
 }
+
+func TestPersonalizeForViewer(t *testing.T) {
+	t.Parallel()
+
+	admin := bson.NewObjectID().Hex()
+	member := bson.NewObjectID().Hex()
+	left := bson.NewObjectID().Hex()
+	leftAt := time.Now().UTC()
+	group := &GroupResponse{
+		ID:         bson.NewObjectID().Hex(),
+		Active:     true,
+		MyRole:     "admin",
+		CanMessage: true,
+		Members: []GroupMemberResponse{
+			{UserID: admin, Role: model.GroupRoleAdmin},
+			{UserID: member, Role: model.GroupRoleMember},
+			{UserID: left, Role: model.GroupRoleMember, LeftAt: &leftAt},
+		},
+		ActorID:        admin,
+		ChangedUserIDs: []string{member},
+	}
+
+	asAdmin := group.PersonalizeForViewer(admin)
+	if asAdmin.MyRole != model.GroupRoleAdmin || !asAdmin.CanMessage {
+		t.Fatalf("admin view: %+v", asAdmin)
+	}
+	asMember := group.PersonalizeForViewer(member)
+	if asMember.MyRole != model.GroupRoleMember || !asMember.CanMessage {
+		t.Fatalf("member view: %+v", asMember)
+	}
+	asLeft := group.PersonalizeForViewer(left)
+	if asLeft.MyRole != "" || asLeft.CanMessage {
+		t.Fatalf("left view should be locked: %+v", asLeft)
+	}
+	if asLeft.ActorID != admin || len(asLeft.ChangedUserIDs) != 1 {
+		t.Fatalf("event metadata should remain: %+v", asLeft)
+	}
+}

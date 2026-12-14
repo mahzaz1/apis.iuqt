@@ -140,6 +140,9 @@ func (f *fakeChatStore) MarkGroupReceiptsRead(ctx context.Context, conversationI
 func (f *fakeChatStore) MarkMessagesDeletedForUser(ctx context.Context, conversationID, userID bson.ObjectID, messageIDs []bson.ObjectID, deletedAt time.Time) error {
 	return nil
 }
+func (f *fakeChatStore) MarkMessagesDeletedForEveryone(ctx context.Context, conversationID, senderID bson.ObjectID, messageIDs []bson.ObjectID, deletedAt time.Time) error {
+	return nil
+}
 func (f *fakeChatStore) MarkAllMessagesDeletedForUser(ctx context.Context, conversationID, userID bson.ObjectID, deletedAt time.Time) error {
 	return nil
 }

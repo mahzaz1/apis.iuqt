@@ -54,6 +54,34 @@ func (d *deleteChatStore) MarkMessagesDeletedForUser(
 	return nil
 }
 
+func (d *deleteChatStore) MarkMessagesDeletedForEveryone(
+	ctx context.Context,
+	conversationID, senderID bson.ObjectID,
+	messageIDs []bson.ObjectID,
+	deletedAt time.Time,
+) error {
+	want := make(map[string]struct{}, len(messageIDs))
+	for _, id := range messageIDs {
+		want[id.Hex()] = struct{}{}
+	}
+	at := deletedAt.UTC()
+	for i := range d.messages {
+		msg := &d.messages[i]
+		if _, ok := want[msg.ID.Hex()]; !ok {
+			continue
+		}
+		if msg.ConversationID != conversationID || msg.SenderID != senderID {
+			continue
+		}
+		msg.Content = ""
+		msg.MediaID = nil
+		msg.DurationSeconds = nil
+		msg.DeletedForEveryoneAt = &at
+		msg.UpdatedAt = at
+	}
+	return nil
+}
+
 func (d *deleteChatStore) ListMessagesByConversationAfter(
 	ctx context.Context,
 	conversationID bson.ObjectID,
@@ -311,5 +339,102 @@ func TestValidateMessagesForDelete(t *testing.T) {
 	})
 	if !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestDeleteMessagesForEveryoneOnlyOwn(t *testing.T) {
+	t.Parallel()
+
+	userA := bson.NewObjectID()
+	userB := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	ownMsg := bson.NewObjectID()
+	peerMsg := bson.NewObjectID()
+	now := time.Now().UTC()
+
+	store := &deleteChatStore{
+		fakeChatStore: fakeChatStore{
+			conv: &model.Conversation{
+				ID:           conversationID,
+				Type:         model.ConversationTypePrivate,
+				Participants: []bson.ObjectID{userA, userB},
+			},
+			friends: true,
+		},
+		messages: []model.Message{
+			{
+				ID:             ownMsg,
+				ConversationID: conversationID,
+				SenderID:       userA,
+				ReceiverID:     userB,
+				MessageType:    model.MessageTypeText,
+				Content:        "mine",
+				Status:         model.MessageStatusSent,
+				CreatedAt:      now,
+				UpdatedAt:      now,
+			},
+			{
+				ID:             peerMsg,
+				ConversationID: conversationID,
+				SenderID:       userB,
+				ReceiverID:     userA,
+				MessageType:    model.MessageTypeText,
+				Content:        "theirs",
+				Status:         model.MessageStatusSent,
+				CreatedAt:      now.Add(time.Second),
+				UpdatedAt:      now.Add(time.Second),
+			},
+		},
+	}
+	svc := newServiceWithDeps(store, nil)
+
+	_, err := svc.DeleteMessages(t.Context(), DeleteMessagesInput{
+		UserID:         userA,
+		ConversationID: conversationID.Hex(),
+		MessageIDs:     []string{ownMsg.Hex(), peerMsg.Hex()},
+		ForEveryone:    true,
+	})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when deleting peer message for everyone, got %v", err)
+	}
+
+	result, err := svc.DeleteMessages(t.Context(), DeleteMessagesInput{
+		UserID:         userA,
+		ConversationID: conversationID.Hex(),
+		MessageIDs:     []string{ownMsg.Hex()},
+		ForEveryone:    true,
+	})
+	if err != nil {
+		t.Fatalf("DeleteMessages for everyone: %v", err)
+	}
+	if !result.ForEveryone || len(result.ParticipantIDs) != 2 {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+
+	pageB, err := svc.ListMessageHistory(t.Context(), ListMessageHistoryInput{
+		UserID:         userB,
+		ConversationID: conversationID.Hex(),
+		LimitRaw:       "20",
+	})
+	if err != nil {
+		t.Fatalf("ListMessageHistory B: %v", err)
+	}
+	if len(pageB.Items) != 2 {
+		t.Fatalf("expected 2 messages (tombstone + peer), got %d", len(pageB.Items))
+	}
+	var tombstone *HistoryMessageItem
+	for i := range pageB.Items {
+		if pageB.Items[i].MessageID == ownMsg.Hex() {
+			tombstone = &pageB.Items[i]
+			break
+		}
+	}
+	if tombstone == nil || !tombstone.Deleted || tombstone.Content != "" {
+		t.Fatalf("expected redacted tombstone, got %+v", tombstone)
+	}
+
+	summary := toLastMessageSummary(&store.messages[0])
+	if summary == nil || !summary.Deleted || summary.Content != "" {
+		t.Fatalf("last message summary should be deleted: %+v", summary)
 	}
 }

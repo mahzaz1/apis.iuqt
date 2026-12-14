@@ -236,6 +236,13 @@ func (f *fakeAccess) HasSharedMediaMessage(ctx context.Context, userID, mediaID 
 	return f.allowed[userID.Hex()+":"+mediaID.Hex()], nil
 }
 
+func (f *fakeAccess) UserCanViewGroupImage(ctx context.Context, userID, mediaID bson.ObjectID) (bool, error) {
+	if f == nil || f.allowed == nil {
+		return false, nil
+	}
+	return f.allowed["group:"+userID.Hex()+":"+mediaID.Hex()], nil
+}
+
 func TestOpenForUserOwnerSharedAndDenied(t *testing.T) {
 	t.Parallel()
 
@@ -282,6 +289,14 @@ func TestOpenForUserOwnerSharedAndDenied(t *testing.T) {
 	if !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for stranger, got %v", err)
 	}
+
+	member := bson.NewObjectID()
+	access.allowed["group:"+member.Hex()+":"+mediaOID.Hex()] = true
+	opened, err = svc.OpenForUser(t.Context(), member, uploaded.MediaID)
+	if err != nil {
+		t.Fatalf("group member should open the group profile image: %v", err)
+	}
+	_ = opened.Body.Close()
 }
 
 func TestProfileAvatarPublicAccess(t *testing.T) {

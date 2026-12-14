@@ -48,7 +48,8 @@ type markReadBody struct {
 }
 
 type deleteMessagesBody struct {
-	MessageIDs []string `json:"message_ids"`
+	MessageIDs  []string `json:"message_ids"`
+	ForEveryone bool     `json:"for_everyone"`
 }
 
 type createGroupBody struct {
@@ -405,7 +406,8 @@ func (h *Handler) MarkRead(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, result)
 }
 
-// DeleteMessages hides one or more messages for the authenticated user only (delete for me).
+// DeleteMessages hides messages for the caller (delete for me), or deletes the
+// caller's own messages for everyone when for_everyone is true.
 func (h *Handler) DeleteMessages(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.UserIDFromContext(r.Context())
 	if !ok {
@@ -419,10 +421,11 @@ func (h *Handler) DeleteMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.service.DeleteMessagesForMe(r.Context(), service.DeleteMessagesInput{
+	result, err := h.service.DeleteMessages(r.Context(), service.DeleteMessagesInput{
 		UserID:         userID,
 		ConversationID: r.PathValue("conversation_id"),
 		MessageIDs:     req.MessageIDs,
+		ForEveryone:    req.ForEveryone,
 	})
 	if err != nil {
 		writeServiceError(w, err)
@@ -490,7 +493,9 @@ func (h *Handler) CreateGroup(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	h.notifyGroupEvent(appws.EventGroupUpdated, result, nil)
+	result.ActorID = creatorID.Hex()
+	result.ChangedUserIDs = append([]string{}, req.MemberIDs...)
+	h.notifyGroupEvent(appws.EventGroupMemberAdded, result, req.MemberIDs)
 	utils.JSON(w, http.StatusCreated, result)
 }
 
@@ -558,7 +563,9 @@ func (h *Handler) AddGroupMembers(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	h.notifyGroupEvent(appws.EventGroupMemberAdded, result, nil)
+	result.ActorID = actorID.Hex()
+	result.ChangedUserIDs = append([]string{}, req.MemberIDs...)
+	h.notifyGroupEvent(appws.EventGroupMemberAdded, result, req.MemberIDs)
 	utils.JSON(w, http.StatusOK, result)
 }
 
@@ -578,6 +585,8 @@ func (h *Handler) JoinGroup(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	result.ActorID = actorID.Hex()
+	result.ChangedUserIDs = []string{actorID.Hex()}
 	h.notifyGroupEvent(appws.EventGroupMemberAdded, result, []string{actorID.Hex()})
 	utils.JSON(w, http.StatusOK, result)
 }
@@ -599,6 +608,8 @@ func (h *Handler) RemoveGroupMember(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	result.ActorID = actorID.Hex()
+	result.ChangedUserIDs = []string{removedUserID}
 	h.notifyGroupEvent(appws.EventGroupMemberRemoved, result, []string{removedUserID})
 	utils.JSON(w, http.StatusOK, result)
 }
@@ -618,6 +629,8 @@ func (h *Handler) LeaveGroup(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	result.ActorID = actorID.Hex()
+	result.ChangedUserIDs = []string{actorID.Hex()}
 	h.notifyGroupEvent(appws.EventGroupMemberLeft, result, []string{actorID.Hex()})
 	utils.JSON(w, http.StatusOK, result)
 }
@@ -677,17 +690,35 @@ func (h *Handler) notifyMessageDeleted(result *service.DeleteMessagesResult) {
 	if h.hub == nil || result == nil || len(result.MessageIDs) == 0 {
 		return
 	}
-	env, err := appws.NewDataEnvelope(appws.EventMessageDeleted, map[string]any{
+	data := map[string]any{
 		"conversation_id": result.ConversationID,
 		"message_ids":     result.MessageIDs,
 		"deleted_at":      result.DeletedAt,
 		"user_id":         result.UserID,
-	})
+		"for_everyone":    result.ForEveryone,
+	}
+	env, err := appws.NewDataEnvelope(appws.EventMessageDeleted, data)
 	if err != nil {
 		return
 	}
 	payload, err := appws.EncodeEnvelope(env)
 	if err != nil {
+		return
+	}
+	if result.ForEveryone {
+		notified := map[string]struct{}{}
+		for _, raw := range result.ParticipantIDs {
+			if raw == "" {
+				continue
+			}
+			if _, ok := notified[raw]; ok {
+				continue
+			}
+			if oid, err := bson.ObjectIDFromHex(raw); err == nil {
+				_ = h.hub.SendToUser(oid, payload)
+				notified[raw] = struct{}{}
+			}
+		}
 		return
 	}
 	if oid, err := bson.ObjectIDFromHex(result.UserID); err == nil {
@@ -761,14 +792,6 @@ func (h *Handler) notifyGroupEvent(eventType string, group *service.GroupRespons
 	if h.hub == nil || group == nil {
 		return
 	}
-	env, err := appws.NewDataEnvelope(eventType, group)
-	if err != nil {
-		return
-	}
-	payload, err := appws.EncodeEnvelope(env)
-	if err != nil {
-		return
-	}
 	notified := map[string]struct{}{}
 	notify := func(raw string) {
 		if raw == "" {
@@ -777,12 +800,27 @@ func (h *Handler) notifyGroupEvent(eventType string, group *service.GroupRespons
 		if _, ok := notified[raw]; ok {
 			return
 		}
-		if oid, err := bson.ObjectIDFromHex(raw); err == nil {
-			_ = h.hub.SendToUser(oid, payload)
-			notified[raw] = struct{}{}
+		oid, err := bson.ObjectIDFromHex(raw)
+		if err != nil {
+			return
 		}
+		// Each recipient gets my_role / can_message for themselves, not the actor.
+		personalized := group.PersonalizeForViewer(raw)
+		env, err := appws.NewDataEnvelope(eventType, personalized)
+		if err != nil {
+			return
+		}
+		payload, err := appws.EncodeEnvelope(env)
+		if err != nil {
+			return
+		}
+		_ = h.hub.SendToUser(oid, payload)
+		notified[raw] = struct{}{}
 	}
 	for _, id := range group.Participants {
+		notify(id)
+	}
+	for _, id := range group.ChangedUserIDs {
 		notify(id)
 	}
 	for _, id := range extraUserIDs {

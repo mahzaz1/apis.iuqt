@@ -12,6 +12,7 @@ import (
 	"apis.iuqt/internal/modules/auth/token"
 	mediaservice "apis.iuqt/internal/modules/media/service"
 	"apis.iuqt/internal/modules/users/service"
+	"apis.iuqt/internal/realtime"
 	"apis.iuqt/pkg/utils"
 )
 
@@ -21,6 +22,7 @@ const avatarMultipartMemory = 1 << 20 // 1 MiB multipart metadata
 type Handler struct {
 	service  *service.Service
 	tokens   *token.Manager
+	realtime *realtime.Social
 	maxBytes int64
 }
 
@@ -31,6 +33,14 @@ func New(svc *service.Service, tokens *token.Manager, maxUploadBytes int64) *Han
 		maxUploadBytes = 5 * 1024 * 1024
 	}
 	return &Handler{service: svc, tokens: tokens, maxBytes: maxUploadBytes}
+}
+
+// SetRealtime attaches live public-profile notifications. Nil leaves HTTP behavior unchanged.
+func (h *Handler) SetRealtime(rt *realtime.Social) {
+	if h == nil {
+		return
+	}
+	h.realtime = rt
 }
 
 type updateProfileRequest struct {
@@ -133,8 +143,15 @@ func (h *Handler) UpdateMe(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	if h.realtime != nil && profilePublicChanged(in) {
+		h.realtime.ProfileUpdated(r.Context(), userID, profile.Username, profile.DisplayName, profile.ProfileImage)
+	}
 
 	utils.JSON(w, http.StatusOK, profile)
+}
+
+func profilePublicChanged(in service.UpdateProfileInput) bool {
+	return in.Username != nil || in.DisplayName != nil || in.AvatarFile != nil || in.ProfileImage != nil
 }
 
 // CheckUsername reports whether a username is available for the authenticated user.

@@ -46,6 +46,11 @@ type SharedAccessChecker interface {
 	HasSharedMediaMessage(ctx context.Context, userID, mediaID bson.ObjectID) (bool, error)
 }
 
+// GroupImageChecker reports whether media is the profile image of a group the user can see.
+type GroupImageChecker interface {
+	UserCanViewGroupImage(ctx context.Context, userID, mediaID bson.ObjectID) (bool, error)
+}
+
 // Service holds media upload and authorized retrieval logic.
 type Service struct {
 	repo     MediaRepository
@@ -227,6 +232,14 @@ func (s *Service) OpenForUser(ctx context.Context, userID bson.ObjectID, mediaID
 				allowed, err = s.access.HasSharedMediaMessage(ctx, userID, oid)
 				if err != nil {
 					return nil, err
+				}
+				if !allowed {
+					if images, ok := s.access.(GroupImageChecker); ok {
+						allowed, err = images.UserCanViewGroupImage(ctx, userID, oid)
+						if err != nil {
+							return nil, err
+						}
+					}
 				}
 			}
 			if !allowed {

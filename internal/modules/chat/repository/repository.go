@@ -263,6 +263,43 @@ func (r *Repository) EnsureIndexes(ctx context.Context) error {
 	return nil
 }
 
+// ListCoParticipantIDs returns other users who share a private chat or group
+// with userID, including people who left a group but still share its history.
+func (r *Repository) ListCoParticipantIDs(ctx context.Context, userID bson.ObjectID) ([]bson.ObjectID, error) {
+	cursor, err := r.conversations.Find(ctx, bson.M{
+		"participants": userID,
+	}, options.Find().SetProjection(bson.M{"participants": 1}))
+	if err != nil {
+		return nil, fmt.Errorf("list co-participants: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	seen := map[string]bson.ObjectID{}
+	for cursor.Next(ctx) {
+		var row struct {
+			Participants []bson.ObjectID `bson:"participants"`
+		}
+		if err := cursor.Decode(&row); err != nil {
+			return nil, fmt.Errorf("decode co-participants: %w", err)
+		}
+		for _, id := range row.Participants {
+			if id == userID || id.IsZero() {
+				continue
+			}
+			seen[id.Hex()] = id
+		}
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate co-participants: %w", err)
+	}
+
+	out := make([]bson.ObjectID, 0, len(seen))
+	for _, id := range seen {
+		out = append(out, id)
+	}
+	return out, nil
+}
+
 // FindPrivateByParticipants returns the private conversation for the user pair, if any.
 func (r *Repository) FindPrivateByParticipants(ctx context.Context, userA, userB bson.ObjectID) (*model.Conversation, error) {
 	if userA == userB {
@@ -903,7 +940,8 @@ func (r *Repository) SearchMessagesInConversation(
 	filter := bson.M{
 		"conversation_id": conversationID,
 		"deleted_for":     bson.M{"$nin": []bson.ObjectID{viewerID}},
-		"message_type":    model.MessageTypeText,
+		"deleted_for_everyone_at": bson.M{"$exists": false},
+		"message_type":            model.MessageTypeText,
 		"content": bson.M{
 			"$regex":   escaped,
 			"$options": "i",
@@ -1047,6 +1085,40 @@ func (r *Repository) MarkMessagesDeletedForUser(
 	})
 	if err != nil {
 		return fmt.Errorf("mark messages deleted for user: %w", err)
+	}
+	return nil
+}
+
+// MarkMessagesDeletedForEveryone tombstones the sender's messages for all participants.
+// Clears content/media so previews and media ACL cannot leak the original body.
+// Only documents with matching sender_id are updated (caller must validate ownership).
+func (r *Repository) MarkMessagesDeletedForEveryone(
+	ctx context.Context,
+	conversationID, senderID bson.ObjectID,
+	messageIDs []bson.ObjectID,
+	deletedAt time.Time,
+) error {
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	deletedAt = deletedAt.UTC()
+	_, err := r.messages.UpdateMany(ctx, bson.M{
+		"_id":             bson.M{"$in": messageIDs},
+		"conversation_id": conversationID,
+		"sender_id":       senderID,
+	}, bson.M{
+		"$set": bson.M{
+			"content":                  "",
+			"deleted_for_everyone_at":  deletedAt,
+			"updated_at":               deletedAt,
+		},
+		"$unset": bson.M{
+			"media_id":         "",
+			"duration_seconds": "",
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("mark messages deleted for everyone: %w", err)
 	}
 	return nil
 }
@@ -1200,11 +1272,15 @@ func (r *Repository) MarkMessagesRead(
 // HasSharedMediaMessage reports whether mediaID appears on a message the user may access:
 // private sender/receiver, or a message in a conversation where the user is an active participant.
 func (r *Repository) HasSharedMediaMessage(ctx context.Context, userID, mediaID bson.ObjectID) (bool, error) {
+	notDeletedForEveryone := bson.M{"deleted_for_everyone_at": bson.M{"$exists": false}}
 	err := r.messages.FindOne(ctx, bson.M{
 		"media_id": mediaID,
-		"$or": []bson.M{
-			{"sender_id": userID},
-			{"receiver_id": userID},
+		"$and": []bson.M{
+			notDeletedForEveryone,
+			{"$or": []bson.M{
+				{"sender_id": userID},
+				{"receiver_id": userID},
+			}},
 		},
 	}).Err()
 	if err == nil {
@@ -1216,7 +1292,10 @@ func (r *Repository) HasSharedMediaMessage(ctx context.Context, userID, mediaID 
 
 	// Group path: media on a message whose conversation currently includes the user.
 	pipeline := mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"media_id": mediaID}}},
+		{{Key: "$match", Value: bson.M{
+			"media_id":                mediaID,
+			"deleted_for_everyone_at": bson.M{"$exists": false},
+		}}},
 		{{Key: "$lookup", Value: bson.M{
 			"from":         conversationsCollection,
 			"localField":   "conversation_id",
@@ -1245,6 +1324,26 @@ func (r *Repository) HasSharedMediaMessage(ctx context.Context, userID, mediaID 
 		return false, fmt.Errorf("iterate shared media membership: %w", err)
 	}
 	return false, nil
+}
+
+// UserCanViewGroupImage reports whether mediaID is the profile image of a group
+// this user belongs to, including a group they have left but can still see.
+func (r *Repository) UserCanViewGroupImage(ctx context.Context, userID, mediaID bson.ObjectID) (bool, error) {
+	err := r.conversations.FindOne(ctx, bson.M{
+		"type":           model.ConversationTypeGroup,
+		"image_media_id": mediaID,
+		"$or": []bson.M{
+			{"participants": userID},
+			{"members.user_id": userID},
+		},
+	}, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	return false, fmt.Errorf("find group profile image: %w", err)
 }
 
 // CreateGroupConversation inserts a new active group conversation.

@@ -94,6 +94,34 @@ type GroupResponse struct {
 	UpdatedAt     time.Time             `json:"updated_at"`
 	LastMessageAt *time.Time            `json:"last_message_at,omitempty"`
 	Created       bool                  `json:"created,omitempty"`
+	// ActorID / ChangedUserIDs are set on live socket membership events only.
+	ActorID        string   `json:"actor_id,omitempty"`
+	ChangedUserIDs []string `json:"changed_user_ids,omitempty"`
+}
+
+// PersonalizeForViewer returns a shallow copy with my_role / can_message for viewerID.
+// Used when the same group snapshot is broadcast to many socket recipients.
+func (g *GroupResponse) PersonalizeForViewer(viewerID string) *GroupResponse {
+	if g == nil {
+		return nil
+	}
+	out := *g
+	out.MyRole = ""
+	out.CanMessage = false
+	if viewerID == "" {
+		return &out
+	}
+	for _, m := range g.Members {
+		if m.UserID != viewerID {
+			continue
+		}
+		if m.LeftAt == nil {
+			out.MyRole = m.Role
+			out.CanMessage = g.Active
+		}
+		break
+	}
+	return &out
 }
 
 // CreateGroup creates a new group with the creator as admin.

@@ -324,6 +324,52 @@ func (r *Repository) RotateSession(ctx context.Context, sessionID, userID bson.O
 	return nil
 }
 
+// RevokeAllActiveSessionsForUser marks every non-revoked session for the user as revoked.
+// Used for single-session login: a new login invalidates all previous devices.
+func (r *Repository) RevokeAllActiveSessionsForUser(ctx context.Context, userID bson.ObjectID) (int64, error) {
+	now := time.Now().UTC()
+	result, err := r.sessions.UpdateMany(ctx, bson.M{
+		"user_id":    userID,
+		"revoked_at": nil,
+	}, bson.M{
+		"$set": bson.M{"revoked_at": now},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("revoke all sessions: %w", err)
+	}
+	return result.ModifiedCount, nil
+}
+
+// CountActiveSessionsForUser returns how many non-revoked, non-expired sessions the user has.
+func (r *Repository) CountActiveSessionsForUser(ctx context.Context, userID bson.ObjectID) (int64, error) {
+	n, err := r.sessions.CountDocuments(ctx, bson.M{
+		"user_id":    userID,
+		"revoked_at": nil,
+		"expires_at": bson.M{"$gt": time.Now().UTC()},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("count active sessions: %w", err)
+	}
+	return n, nil
+}
+
+// IsSessionActive reports whether the session exists, belongs to userID, is not revoked, and not expired.
+func (r *Repository) IsSessionActive(ctx context.Context, sessionID, userID bson.ObjectID) (bool, error) {
+	err := r.sessions.FindOne(ctx, bson.M{
+		"_id":        sessionID,
+		"user_id":    userID,
+		"revoked_at": nil,
+		"expires_at": bson.M{"$gt": time.Now().UTC()},
+	}).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check session active: %w", err)
+	}
+	return true, nil
+}
+
 // RevokeSession marks a session revoked for the owning user only.
 func (r *Repository) RevokeSession(ctx context.Context, sessionID, userID bson.ObjectID) error {
 	now := time.Now().UTC()

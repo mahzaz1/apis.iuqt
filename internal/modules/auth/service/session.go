@@ -38,6 +38,7 @@ type RefreshResult struct {
 	RefreshToken          string `json:"refresh_token"`
 	AccessTokenExpiresAt  string `json:"access_token_expires_at"`
 	RefreshTokenExpiresAt string `json:"refresh_token_expires_at"`
+	SessionID             string `json:"session_id"`
 }
 
 // LogoutInput revokes the caller's session identified by refresh token.
@@ -82,7 +83,7 @@ func (s *Service) RefreshTokens(ctx context.Context, in RefreshInput) (*RefreshR
 		return nil, err
 	}
 
-	pair, err := s.tokens.Issue(session.UserID, session.HomeRegion)
+	pair, err := s.tokens.Issue(session.UserID, session.HomeRegion, session.ID)
 	if err != nil {
 		return nil, fmt.Errorf("issue tokens: %w", err)
 	}
@@ -97,6 +98,7 @@ func (s *Service) RefreshTokens(ctx context.Context, in RefreshInput) (*RefreshR
 		RefreshToken:          pair.RefreshToken,
 		AccessTokenExpiresAt:  pair.AccessTokenExpiresAt.Format(time.RFC3339),
 		RefreshTokenExpiresAt: pair.RefreshTokenExpiresAt.Format(time.RFC3339),
+		SessionID:             session.ID.Hex(),
 	}, nil
 }
 

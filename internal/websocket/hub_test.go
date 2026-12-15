@@ -87,6 +87,42 @@ func TestHubSendToUserOfflineIsNoop(t *testing.T) {
 	}
 }
 
+func TestHubReplaceUserSessionsNotifiesAndCloses(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	userID := bson.NewObjectID()
+	c1 := &Client{ID: "1", UserID: userID, send: make(chan []byte, 2), done: make(chan struct{})}
+	c2 := &Client{ID: "2", UserID: userID, send: make(chan []byte, 2), done: make(chan struct{})}
+	hub.Register(c1)
+	hub.Register(c2)
+
+	payload := []byte(`{"type":"session.replaced"}`)
+	notified := hub.ReplaceUserSessions(userID, payload)
+	if notified != 2 {
+		t.Fatalf("expected 2 notified, got %d", notified)
+	}
+
+	select {
+	case got := <-c1.send:
+		if string(got) != string(payload) {
+			t.Fatalf("unexpected payload: %s", got)
+		}
+	default:
+		t.Fatal("expected payload on c1 before close")
+	}
+	select {
+	case <-c1.done:
+	case <-time.After(time.Second):
+		t.Fatal("expected c1 closed")
+	}
+	select {
+	case <-c2.done:
+	case <-time.After(time.Second):
+		t.Fatal("expected c2 closed")
+	}
+}
+
 func TestClientTrySendAfterClose(t *testing.T) {
 	t.Parallel()
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"apis.iuqt/internal/modules/chat/model"
@@ -167,6 +168,19 @@ func (r *Repository) EnsureIndexes(ctx context.Context) error {
 	})
 	if err != nil {
 		return fmt.Errorf("ensure messages media_id index: %w", err)
+	}
+
+	_, err = r.messages.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "conversation_id", Value: 1},
+			{Key: "message_type", Value: 1},
+			{Key: "created_at", Value: -1},
+			{Key: "_id", Value: -1},
+		},
+		Options: options.Index().SetName("idx_messages_conversation_type_created"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure messages conversation type gallery index: %w", err)
 	}
 
 	_, err = r.conversations.Indexes().CreateOne(ctx, mongo.IndexModel{
@@ -924,38 +938,45 @@ func decodeMessageCursorResults(ctx context.Context, cursor *mongo.Cursor) ([]mo
 	return items, nil
 }
 
-// SearchMessagesInConversation returns text messages whose content contains query,
-// newest first. Messages the viewer deleted for themselves are omitted.
-// before is an exclusive cursor for paging to older matches (created_at/_id less than).
-// Callers should request limit+1 to detect whether another page exists.
-func (r *Repository) SearchMessagesInConversation(
-	ctx context.Context,
-	conversationID bson.ObjectID,
-	viewerID bson.ObjectID,
-	query string,
-	before *MessageCursor,
-	limit int64,
-) ([]model.Message, error) {
-	escaped := regexp.QuoteMeta(query)
-	filter := bson.M{
+// visibleMessageFilter is the base filter for messages a viewer may see in a conversation.
+func visibleMessageFilter(conversationID, viewerID bson.ObjectID) bson.M {
+	return bson.M{
 		"conversation_id":         conversationID,
 		"deleted_for":             bson.M{"$nin": []bson.ObjectID{viewerID}},
 		"deleted_for_everyone_at": bson.M{"$exists": false},
-		"message_type":            model.MessageTypeText,
-		"content": bson.M{
-			"$regex":   escaped,
-			"$options": "i",
+	}
+}
+
+func applyBeforeCursor(filter bson.M, before *MessageCursor) {
+	if before == nil {
+		return
+	}
+	filter["$or"] = []bson.M{
+		{"created_at": bson.M{"$lt": before.CreatedAt}},
+		{
+			"created_at": before.CreatedAt,
+			"_id":        bson.M{"$lt": before.ID},
 		},
 	}
-	if before != nil {
-		filter["$or"] = []bson.M{
-			{"created_at": bson.M{"$lt": before.CreatedAt}},
-			{
-				"created_at": before.CreatedAt,
-				"_id":        bson.M{"$lt": before.ID},
-			},
-		}
+}
+
+// ListConversationMediaByTypes returns media messages (image/video/audio/document)
+// newest first. Callers should request limit+1 to detect has_more.
+func (r *Repository) ListConversationMediaByTypes(
+	ctx context.Context,
+	conversationID bson.ObjectID,
+	viewerID bson.ObjectID,
+	messageTypes []string,
+	before *MessageCursor,
+	limit int64,
+) ([]model.Message, error) {
+	if len(messageTypes) == 0 {
+		return []model.Message{}, nil
 	}
+	filter := visibleMessageFilter(conversationID, viewerID)
+	filter["message_type"] = bson.M{"$in": messageTypes}
+	filter["media_id"] = bson.M{"$exists": true}
+	applyBeforeCursor(filter, before)
 
 	opts := options.Find().
 		SetSort(bson.D{
@@ -963,6 +984,169 @@ func (r *Repository) SearchMessagesInConversation(
 			{Key: "_id", Value: -1},
 		}).
 		SetLimit(limit)
+
+	cursor, err := r.messages.Find(ctx, filter, opts)
+	if err != nil {
+		return nil, fmt.Errorf("list conversation media: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	var items []model.Message
+	for cursor.Next(ctx) {
+		var msg model.Message
+		if err := cursor.Decode(&msg); err != nil {
+			return nil, fmt.Errorf("decode conversation media: %w", err)
+		}
+		items = append(items, msg)
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate conversation media: %w", err)
+	}
+	if items == nil {
+		items = []model.Message{}
+	}
+	return items, nil
+}
+
+// CountConversationMediaByTypes counts visible media messages of the given types.
+func (r *Repository) CountConversationMediaByTypes(
+	ctx context.Context,
+	conversationID bson.ObjectID,
+	viewerID bson.ObjectID,
+	messageTypes []string,
+) (int64, error) {
+	if len(messageTypes) == 0 {
+		return 0, nil
+	}
+	filter := visibleMessageFilter(conversationID, viewerID)
+	filter["message_type"] = bson.M{"$in": messageTypes}
+	filter["media_id"] = bson.M{"$exists": true}
+	n, err := r.messages.CountDocuments(ctx, filter)
+	if err != nil {
+		return 0, fmt.Errorf("count conversation media: %w", err)
+	}
+	return n, nil
+}
+
+// urlInTextRegex matches http(s) links inside message content (Mongo $regex).
+const urlInTextRegex = `https?://[^\s<>"']+`
+
+// ListConversationLinkMessages returns text messages that contain URLs, newest first.
+// Callers should request limit+1 to detect has_more.
+func (r *Repository) ListConversationLinkMessages(
+	ctx context.Context,
+	conversationID bson.ObjectID,
+	viewerID bson.ObjectID,
+	before *MessageCursor,
+	limit int64,
+) ([]model.Message, error) {
+	filter := visibleMessageFilter(conversationID, viewerID)
+	filter["message_type"] = model.MessageTypeText
+	filter["content"] = bson.M{
+		"$regex":   urlInTextRegex,
+		"$options": "i",
+	}
+	applyBeforeCursor(filter, before)
+
+	opts := options.Find().
+		SetSort(bson.D{
+			{Key: "created_at", Value: -1},
+			{Key: "_id", Value: -1},
+		}).
+		SetLimit(limit)
+
+	cursor, err := r.messages.Find(ctx, filter, opts)
+	if err != nil {
+		return nil, fmt.Errorf("list conversation links: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	var items []model.Message
+	for cursor.Next(ctx) {
+		var msg model.Message
+		if err := cursor.Decode(&msg); err != nil {
+			return nil, fmt.Errorf("decode conversation link message: %w", err)
+		}
+		items = append(items, msg)
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate conversation links: %w", err)
+	}
+	if items == nil {
+		items = []model.Message{}
+	}
+	return items, nil
+}
+
+// CountConversationLinkMessages counts visible text messages that contain URLs.
+func (r *Repository) CountConversationLinkMessages(
+	ctx context.Context,
+	conversationID bson.ObjectID,
+	viewerID bson.ObjectID,
+) (int64, error) {
+	filter := visibleMessageFilter(conversationID, viewerID)
+	filter["message_type"] = model.MessageTypeText
+	filter["content"] = bson.M{
+		"$regex":   urlInTextRegex,
+		"$options": "i",
+	}
+	n, err := r.messages.CountDocuments(ctx, filter)
+	if err != nil {
+		return 0, fmt.Errorf("count conversation links: %w", err)
+	}
+	return n, nil
+}
+
+// MessageSearchFilter controls in-conversation message search (text and/or date).
+type MessageSearchFilter struct {
+	// Query is optional when From/ToExclusive bound a date window.
+	Query string
+	// From is inclusive created_at lower bound (optional).
+	From *time.Time
+	// ToExclusive is exclusive created_at upper bound (optional).
+	ToExclusive *time.Time
+	Before      *MessageCursor
+	Limit       int64
+}
+
+// SearchMessagesInConversation returns matching messages newest first.
+// With Query set: text messages whose content contains query (case-insensitive).
+// With only a date window: all visible message types in that range (WhatsApp date search).
+// Messages the viewer deleted-for-me / delete-for-everyone are omitted.
+// Callers should request limit+1 to detect whether another page exists.
+func (r *Repository) SearchMessagesInConversation(
+	ctx context.Context,
+	conversationID bson.ObjectID,
+	viewerID bson.ObjectID,
+	in MessageSearchFilter,
+) ([]model.Message, error) {
+	filter := visibleMessageFilter(conversationID, viewerID)
+	query := strings.TrimSpace(in.Query)
+	if query != "" {
+		filter["message_type"] = model.MessageTypeText
+		filter["content"] = bson.M{
+			"$regex":   regexp.QuoteMeta(query),
+			"$options": "i",
+		}
+	}
+	created := bson.M{}
+	if in.From != nil {
+		created["$gte"] = in.From.UTC()
+	}
+	if in.ToExclusive != nil {
+		created["$lt"] = in.ToExclusive.UTC()
+	}
+	if len(created) > 0 {
+		filter["created_at"] = created
+	}
+	applyBeforeCursor(filter, in.Before)
+
+	opts := options.Find().
+		SetSort(bson.D{
+			{Key: "created_at", Value: -1},
+			{Key: "_id", Value: -1},
+		}).
+		SetLimit(in.Limit)
 
 	cursor, err := r.messages.Find(ctx, filter, opts)
 	if err != nil {
@@ -1129,7 +1313,7 @@ func (r *Repository) UpdateMessageContent(
 
 // MarkMessagesDeletedForEveryone tombstones the sender's messages for all participants.
 // Clears content/media so previews and media ACL cannot leak the original body.
-// Only documents with matching sender_id are updated (caller must validate ownership).
+// Only documents with matching sender_id and created within the last 5 minutes are updated.
 func (r *Repository) MarkMessagesDeletedForEveryone(
 	ctx context.Context,
 	conversationID, senderID bson.ObjectID,
@@ -1140,10 +1324,11 @@ func (r *Repository) MarkMessagesDeletedForEveryone(
 		return nil
 	}
 	deletedAt = deletedAt.UTC()
-	_, err := r.messages.UpdateMany(ctx, bson.M{
+	result, err := r.messages.UpdateMany(ctx, bson.M{
 		"_id":             bson.M{"$in": messageIDs},
 		"conversation_id": conversationID,
 		"sender_id":       senderID,
+		"created_at":      bson.M{"$gte": deletedAt.Add(-5 * time.Minute)},
 	}, bson.M{
 		"$set": bson.M{
 			"content":                 "",
@@ -1153,10 +1338,15 @@ func (r *Repository) MarkMessagesDeletedForEveryone(
 		"$unset": bson.M{
 			"media_id":         "",
 			"duration_seconds": "",
+			"shared_contact":   "",
 		},
 	})
 	if err != nil {
 		return fmt.Errorf("mark messages deleted for everyone: %w", err)
+	}
+	if result.MatchedCount != int64(len(messageIDs)) {
+		// Outside the 5-minute window, wrong sender, or missing ids (service validates first).
+		return ErrMessageNotFound
 	}
 	return nil
 }
@@ -1896,6 +2086,80 @@ func (r *Repository) setConversationUserFlag(
 		return fmt.Errorf("set conversation %s: %w", flagKey, err)
 	}
 	return nil
+}
+
+// ReplacePinnedMessages overwrites the conversation-wide pinned message list.
+func (r *Repository) ReplacePinnedMessages(ctx context.Context, conversationID bson.ObjectID, pins []model.PinnedMessage) error {
+	now := time.Now().UTC()
+	set := bson.M{"updated_at": now}
+	update := bson.M{"$set": set}
+	if len(pins) == 0 {
+		update["$unset"] = bson.M{"pinned_messages": ""}
+	} else {
+		set["pinned_messages"] = pins
+	}
+	result, err := r.conversations.UpdateOne(ctx, bson.M{"_id": conversationID}, update)
+	if err != nil {
+		return fmt.Errorf("replace pinned messages: %w", err)
+	}
+	if result.MatchedCount == 0 {
+		return ErrConversationNotFound
+	}
+	return nil
+}
+
+// ExpiredPinnedRemoval is one pin removed by the expiry sweeper (for WS fanout).
+type ExpiredPinnedRemoval struct {
+	ConversationID bson.ObjectID
+	MessageID      bson.ObjectID
+	Participants   []bson.ObjectID
+}
+
+// SweepExpiredPinnedMessages removes pins whose expires_at has passed and returns
+// each removed entry so callers can notify participants.
+func (r *Repository) SweepExpiredPinnedMessages(ctx context.Context, now time.Time) ([]ExpiredPinnedRemoval, error) {
+	now = now.UTC()
+	cursor, err := r.conversations.Find(ctx, bson.M{
+		"pinned_messages.expires_at": bson.M{"$lte": now},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("find expired pins: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	var out []ExpiredPinnedRemoval
+	for cursor.Next(ctx) {
+		var conv model.Conversation
+		if err := cursor.Decode(&conv); err != nil {
+			return nil, fmt.Errorf("decode conversation for pin sweep: %w", err)
+		}
+		kept := make([]model.PinnedMessage, 0, len(conv.PinnedMessages))
+		removed := make([]bson.ObjectID, 0)
+		for _, pin := range conv.PinnedMessages {
+			if pin.ExpiresAt.UTC().After(now) {
+				kept = append(kept, pin)
+			} else {
+				removed = append(removed, pin.MessageID)
+			}
+		}
+		if len(removed) == 0 {
+			continue
+		}
+		if err := r.ReplacePinnedMessages(ctx, conv.ID, kept); err != nil {
+			return nil, err
+		}
+		for _, mid := range removed {
+			out = append(out, ExpiredPinnedRemoval{
+				ConversationID: conv.ID,
+				MessageID:      mid,
+				Participants:   append([]bson.ObjectID{}, conv.Participants...),
+			})
+		}
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate expired pins: %w", err)
+	}
+	return out, nil
 }
 
 // Ensure friendsrepo is referenced so callers can pass *friendsrepo.Repository

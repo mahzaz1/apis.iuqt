@@ -197,14 +197,36 @@ func (f *fakeChatStore) ListMessagesByConversationAfter(ctx context.Context, con
 func (f *fakeChatStore) ListMessagesByConversationBefore(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, before *chatrepo.MessageCursor, limit int64) ([]model.Message, error) {
 	return nil, errors.New("not implemented")
 }
-func (f *fakeChatStore) SearchMessagesInConversation(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, query string, before *chatrepo.MessageCursor, limit int64) ([]model.Message, error) {
+func (f *fakeChatStore) SearchMessagesInConversation(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, filter chatrepo.MessageSearchFilter) ([]model.Message, error) {
 	return nil, errors.New("not implemented")
+}
+func (f *fakeChatStore) ListConversationMediaByTypes(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, messageTypes []string, before *chatrepo.MessageCursor, limit int64) ([]model.Message, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeChatStore) CountConversationMediaByTypes(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, messageTypes []string) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+func (f *fakeChatStore) ListConversationLinkMessages(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, before *chatrepo.MessageCursor, limit int64) ([]model.Message, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeChatStore) CountConversationLinkMessages(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID) (int64, error) {
+	return 0, errors.New("not implemented")
 }
 func (f *fakeChatStore) UserTouchedGroup(ctx context.Context, userID, conversationID bson.ObjectID) (bool, error) {
 	return false, nil
 }
 func (f *fakeChatStore) EnsureSoftLeftGroupMember(ctx context.Context, conversationID, userID bson.ObjectID) (*model.Conversation, error) {
 	return f.conv, nil
+}
+func (f *fakeChatStore) ReplacePinnedMessages(ctx context.Context, conversationID bson.ObjectID, pins []model.PinnedMessage) error {
+	if f.conv == nil || f.conv.ID != conversationID {
+		return chatrepo.ErrConversationNotFound
+	}
+	f.conv.PinnedMessages = append([]model.PinnedMessage{}, pins...)
+	return nil
+}
+func (f *fakeChatStore) SweepExpiredPinnedMessages(ctx context.Context, now time.Time) ([]chatrepo.ExpiredPinnedRemoval, error) {
+	return nil, nil
 }
 
 func TestSendImageMessageSuccess(t *testing.T) {

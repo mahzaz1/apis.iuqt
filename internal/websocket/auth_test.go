@@ -26,7 +26,7 @@ func TestAuthenticateRequestBearer(t *testing.T) {
 
 	tokens := newTestTokenManager(t)
 	userID := bson.NewObjectID()
-	pair, err := tokens.Issue(userID, "sg")
+	pair, err := tokens.Issue(userID, "sg", bson.NewObjectID())
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -48,7 +48,7 @@ func TestAuthenticateRequestQueryToken(t *testing.T) {
 
 	tokens := newTestTokenManager(t)
 	userID := bson.NewObjectID()
-	pair, err := tokens.Issue(userID, "sg")
+	pair, err := tokens.Issue(userID, "sg", bson.NewObjectID())
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}

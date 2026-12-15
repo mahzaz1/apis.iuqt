@@ -98,7 +98,7 @@ func TestUploadAndOwnerGet(t *testing.T) {
 		RefreshTTL:    24 * time.Hour,
 	})
 	ownerID := bson.NewObjectID()
-	pair, err := tokens.Issue(ownerID, "sg")
+	pair, err := tokens.Issue(ownerID, "sg", bson.NewObjectID())
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}

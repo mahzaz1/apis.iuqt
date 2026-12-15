@@ -9,17 +9,28 @@ import (
 	"apis.iuqt/internal/modules/auth/service"
 	"apis.iuqt/internal/modules/auth/token"
 	"apis.iuqt/pkg/utils"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+// SessionReplacedFunc notifies older device sockets that this account logged in elsewhere.
+type SessionReplacedFunc func(userID bson.ObjectID, activeSessionID string)
 
 // Handler holds HTTP handlers for authentication endpoints.
 type Handler struct {
-	service *service.Service
-	tokens  *token.Manager
+	service          *service.Service
+	tokens           *token.Manager
+	onSessionReplace SessionReplacedFunc
 }
 
 // New creates an auth HTTP handler.
 func New(svc *service.Service, tokens *token.Manager) *Handler {
 	return &Handler{service: svc, tokens: tokens}
+}
+
+// SetSessionReplacedHook wires realtime kick for single-session login.
+func (h *Handler) SetSessionReplacedHook(fn SessionReplacedFunc) {
+	h.onSessionReplace = fn
 }
 
 type phoneRequest struct {
@@ -144,6 +155,11 @@ func (h *Handler) VerifyLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeServiceError(w, err)
 		return
+	}
+
+	// Kick older sockets after sessions are revoked and the new session exists.
+	if h.onSessionReplace != nil && result.User != nil && result.SessionID != "" {
+		h.onSessionReplace(result.User.ID, result.SessionID)
 	}
 
 	utils.JSON(w, http.StatusOK, result)

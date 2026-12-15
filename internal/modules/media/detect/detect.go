@@ -53,6 +53,8 @@ func Detect(header []byte) (*Result, error) {
 		return detectWebM(header)
 	case isISOBMFF(header):
 		return detectISOBMFF(header)
+	case hasPrefix(header, []byte("%PDF")):
+		return &Result{Category: model.CategoryDocument, MIMEType: "application/pdf", Ext: ".pdf"}, nil
 	default:
 		return nil, ErrUnsupportedType
 	}

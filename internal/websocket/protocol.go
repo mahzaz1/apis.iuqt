@@ -42,6 +42,14 @@ const (
 	// EventContactNicknameUpdated is private to the owner (only they see the nickname).
 	EventContactNicknameUpdated = "contact.nickname_updated"
 
+	// EventSessionReplaced is pushed to older device sockets when the same account
+	// logs in elsewhere. data.session_id is the winning (new) session.
+	EventSessionReplaced = "session.replaced"
+
+	// EventMessagePinned / EventMessageUnpinned are conversation-wide (all participants).
+	EventMessagePinned   = "message.pinned"
+	EventMessageUnpinned = "message.unpinned"
+
 	EventCallIncoming                = "call.incoming"
 	EventCallRinging                 = "call.ringing"
 	EventCallAccepted                = "call.accepted"

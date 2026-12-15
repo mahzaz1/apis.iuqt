@@ -438,3 +438,80 @@ func TestDeleteMessagesForEveryoneOnlyOwn(t *testing.T) {
 		t.Fatalf("last message summary should be deleted: %+v", summary)
 	}
 }
+
+func TestDeleteMessagesForEveryoneRejectsAfterFiveMinutes(t *testing.T) {
+	t.Parallel()
+
+	userA := bson.NewObjectID()
+	userB := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	ownMsg := bson.NewObjectID()
+	now := time.Now().UTC()
+
+	store := &deleteChatStore{
+		fakeChatStore: fakeChatStore{
+			conv: &model.Conversation{
+				ID:           conversationID,
+				Type:         model.ConversationTypePrivate,
+				Participants: []bson.ObjectID{userA, userB},
+			},
+			friends: true,
+		},
+		messages: []model.Message{{
+			ID:             ownMsg,
+			ConversationID: conversationID,
+			SenderID:       userA,
+			ReceiverID:     userB,
+			MessageType:    model.MessageTypeText,
+			Content:        "too old",
+			Status:         model.MessageStatusSent,
+			CreatedAt:      now.Add(-6 * time.Minute),
+			UpdatedAt:      now.Add(-6 * time.Minute),
+		}},
+	}
+	svc := newServiceWithDeps(store, nil)
+
+	_, err := svc.DeleteMessages(t.Context(), DeleteMessagesInput{
+		UserID:         userA,
+		ConversationID: conversationID.Hex(),
+		MessageIDs:     []string{ownMsg.Hex()},
+		ForEveryone:    true,
+	})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden after 5 minutes, got %v", err)
+	}
+	if store.messages[0].DeletedForEveryoneAt != nil || store.messages[0].Content != "too old" {
+		t.Fatalf("message should remain unchanged: %+v", store.messages[0])
+	}
+
+	// Delete for me still works after the window.
+	_, err = svc.DeleteMessages(t.Context(), DeleteMessagesInput{
+		UserID:         userA,
+		ConversationID: conversationID.Hex(),
+		MessageIDs:     []string{ownMsg.Hex()},
+		ForEveryone:    false,
+	})
+	if err != nil {
+		t.Fatalf("delete for me should still work: %v", err)
+	}
+}
+
+func TestValidateMessagesWithinDeleteForEveryoneWindow(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	err := validateMessagesWithinDeleteForEveryoneWindow([]model.Message{
+		{CreatedAt: now.Add(-4 * time.Minute)},
+		{CreatedAt: now.Add(-6 * time.Minute)},
+	}, now)
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when any message is outside window, got %v", err)
+	}
+
+	if err := validateMessagesWithinDeleteForEveryoneWindow([]model.Message{
+		{CreatedAt: now.Add(-4 * time.Minute)},
+		{CreatedAt: now.Add(-30 * time.Second)},
+	}, now); err != nil {
+		t.Fatalf("expected within window: %v", err)
+	}
+}

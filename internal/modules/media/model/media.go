@@ -8,9 +8,10 @@ import (
 
 // Media category values.
 const (
-	CategoryImage = "image"
-	CategoryVideo = "video"
-	CategoryAudio = "audio"
+	CategoryImage    = "image"
+	CategoryVideo    = "video"
+	CategoryAudio    = "audio"
+	CategoryDocument = "document"
 )
 
 // Storage provider values.

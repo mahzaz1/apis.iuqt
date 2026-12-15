@@ -19,6 +19,7 @@ import (
 	authrepo "apis.iuqt/internal/modules/auth/repository"
 	authservice "apis.iuqt/internal/modules/auth/service"
 	"apis.iuqt/internal/modules/auth/token"
+	chatmod "apis.iuqt/internal/modules/chat"
 	chathandler "apis.iuqt/internal/modules/chat/handler"
 	chatrepo "apis.iuqt/internal/modules/chat/repository"
 	chatservice "apis.iuqt/internal/modules/chat/service"
@@ -163,12 +164,28 @@ func run() error {
 		LogCodes:       cfg.AppEnv == "development",
 	})
 	authHTTP := authhandler.New(svc, tokenManager)
+	// Single-session: access JWTs must match a live refresh session.
+	middleware.SetSessionChecker(repo.IsSessionActive)
 	friendsSvc := friendsservice.New(friendsRepo, repo)
 	friendsHTTP := friendshandler.New(friendsSvc, tokenManager)
 	chatHub := appws.NewHubWithPresence(appws.HubOptions{
 		Presence:   presenceTracker,
 		InstanceID: cfg.ServerInstanceID,
 		Heartbeat:  cfg.PresenceHeartbeat,
+	})
+	authHTTP.SetSessionReplacedHook(func(userID bson.ObjectID, activeSessionID string) {
+		env, err := appws.NewDataEnvelope(appws.EventSessionReplaced, map[string]any{
+			"reason":     "login_elsewhere",
+			"session_id": activeSessionID,
+		})
+		if err != nil {
+			return
+		}
+		payload, err := appws.EncodeEnvelope(env)
+		if err != nil {
+			return
+		}
+		chatHub.ReplaceUserSessions(userID, payload)
 	})
 	onlineStatus := &appws.OnlineStatus{Hub: chatHub, Presence: presenceTracker}
 	localMediaStore, err := mediastorage.NewLocal(cfg.MediaUploadDir)
@@ -231,6 +248,7 @@ func run() error {
 		Push:            pushSender,
 	})
 	live.StartRingSweeper(ctx, callSvc, 5*time.Second)
+	chatmod.StartPinSweeper(ctx, chatSvc, 30*time.Second, chatHTTP.NotifyPinExpired)
 	liveHTTP := livehandler.New(callSvc, tokenManager)
 
 	devicesSvc := devicesservice.New(devicesRepo)

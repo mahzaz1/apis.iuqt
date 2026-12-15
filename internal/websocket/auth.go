@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"apis.iuqt/internal/middleware"
 	"apis.iuqt/internal/modules/auth/token"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -13,6 +14,7 @@ import (
 // AuthenticateRequest resolves the authenticated user for a WebSocket upgrade.
 // It accepts Authorization: Bearer <access_token> or ?token=<access_token>
 // (query token matches the project's WSS access convention).
+// When middleware.SetSessionChecker is configured, revoked sessions are rejected.
 func AuthenticateRequest(r *http.Request, tokens *token.Manager) (bson.ObjectID, error) {
 	if tokens == nil {
 		return bson.ObjectID{}, fmt.Errorf("token manager is required")
@@ -23,14 +25,9 @@ func AuthenticateRequest(r *http.Request, tokens *token.Manager) (bson.ObjectID,
 		return bson.ObjectID{}, err
 	}
 
-	claims, err := tokens.ParseAccess(raw)
+	userID, err := middleware.AuthenticateAccessToken(r.Context(), tokens, raw)
 	if err != nil {
-		return bson.ObjectID{}, fmt.Errorf("invalid or expired access token")
-	}
-
-	userID, err := bson.ObjectIDFromHex(claims.UserID)
-	if err != nil {
-		return bson.ObjectID{}, fmt.Errorf("invalid access token subject")
+		return bson.ObjectID{}, err
 	}
 	return userID, nil
 }

@@ -15,6 +15,8 @@ import (
 	"apis.iuqt/internal/modules/auth/repository"
 	"apis.iuqt/internal/modules/auth/token"
 	"apis.iuqt/internal/modules/regions"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 var (
@@ -113,6 +115,7 @@ type LoginResult struct {
 	RefreshToken          string      `json:"refresh_token"`
 	AccessTokenExpiresAt  string      `json:"access_token_expires_at"`
 	RefreshTokenExpiresAt string      `json:"refresh_token_expires_at"`
+	SessionID             string      `json:"session_id"`
 	User                  *model.User `json:"user"`
 }
 
@@ -244,12 +247,19 @@ func (s *Service) CompleteLogin(ctx context.Context, in CompleteLoginInput) (*Lo
 		return nil, mapOTPError(err)
 	}
 
-	pair, err := s.tokens.Issue(user.ID, user.HomeRegion)
+	// Single active session: revoke every previous device before issuing the new one.
+	if _, err := s.repo.RevokeAllActiveSessionsForUser(ctx, user.ID); err != nil {
+		return nil, err
+	}
+
+	sessionID := bson.NewObjectID()
+	pair, err := s.tokens.Issue(user.ID, user.HomeRegion, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("issue tokens: %w", err)
 	}
 
 	session := &model.Session{
+		ID:               sessionID,
 		UserID:           user.ID,
 		HomeRegion:       user.HomeRegion,
 		RefreshTokenHash: pair.RefreshTokenHash,
@@ -265,6 +275,7 @@ func (s *Service) CompleteLogin(ctx context.Context, in CompleteLoginInput) (*Lo
 		RefreshToken:          pair.RefreshToken,
 		AccessTokenExpiresAt:  pair.AccessTokenExpiresAt.Format("2006-01-02T15:04:05Z07:00"),
 		RefreshTokenExpiresAt: pair.RefreshTokenExpiresAt.Format("2006-01-02T15:04:05Z07:00"),
+		SessionID:             sessionID.Hex(),
 		User:                  user,
 	}, nil
 }

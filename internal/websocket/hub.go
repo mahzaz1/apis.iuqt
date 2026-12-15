@@ -218,6 +218,23 @@ func (h *Hub) SendToUser(userID bson.ObjectID, payload []byte) int {
 	return delivered
 }
 
+// ReplaceUserSessions notifies then closes every local connection for the user.
+// Used when a new login replaces older sessions (single-device policy).
+func (h *Hub) ReplaceUserSessions(userID bson.ObjectID, payload []byte) int {
+	if h == nil {
+		return 0
+	}
+	clients := h.snapshot(userID)
+	notified := 0
+	for _, client := range clients {
+		if len(payload) > 0 && client.TrySend(payload) {
+			notified++
+		}
+		client.Close()
+	}
+	return notified
+}
+
 // SendMessageNewToUser delivers a message.new payload to the user's local
 // connections with per-connection message-id dedupe.
 func (h *Hub) SendMessageNewToUser(userID bson.ObjectID, messageID string, payload []byte) int {

@@ -25,6 +25,8 @@ type Claims struct {
 	UserID     string `json:"uid"`
 	HomeRegion string `json:"home_region"`
 	TokenType  string `json:"token_type"`
+	// SessionID ties the JWT to a refresh session so login-elsewhere can invalidate access tokens.
+	SessionID string `json:"sid,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -52,18 +54,22 @@ func NewManager(cfg Config) *Manager {
 	return &Manager{cfg: cfg}
 }
 
-// Issue creates a signed access token and refresh token for the user.
-func (m *Manager) Issue(userID bson.ObjectID, homeRegion string) (*Pair, error) {
+// Issue creates a signed access token and refresh token for the user, bound to sessionID.
+func (m *Manager) Issue(userID bson.ObjectID, homeRegion string, sessionID bson.ObjectID) (*Pair, error) {
+	if sessionID.IsZero() {
+		return nil, fmt.Errorf("session id is required")
+	}
 	now := time.Now().UTC()
 	accessExp := now.Add(m.cfg.AccessTTL)
 	refreshExp := now.Add(m.cfg.RefreshTTL)
+	sid := sessionID.Hex()
 
-	accessToken, err := m.sign(userID.Hex(), homeRegion, TokenTypeAccess, m.cfg.AccessSecret, now, accessExp)
+	accessToken, err := m.sign(userID.Hex(), homeRegion, sid, TokenTypeAccess, m.cfg.AccessSecret, now, accessExp)
 	if err != nil {
 		return nil, fmt.Errorf("sign access token: %w", err)
 	}
 
-	refreshToken, err := m.sign(userID.Hex(), homeRegion, TokenTypeRefresh, m.cfg.RefreshSecret, now, refreshExp)
+	refreshToken, err := m.sign(userID.Hex(), homeRegion, sid, TokenTypeRefresh, m.cfg.RefreshSecret, now, refreshExp)
 	if err != nil {
 		return nil, fmt.Errorf("sign refresh token: %w", err)
 	}
@@ -77,7 +83,7 @@ func (m *Manager) Issue(userID bson.ObjectID, homeRegion string) (*Pair, error) 
 	}, nil
 }
 
-func (m *Manager) sign(userID, homeRegion, tokenType, secret string, issuedAt, expiresAt time.Time) (string, error) {
+func (m *Manager) sign(userID, homeRegion, sessionID, tokenType, secret string, issuedAt, expiresAt time.Time) (string, error) {
 	jti, err := randomID()
 	if err != nil {
 		return "", err
@@ -87,6 +93,7 @@ func (m *Manager) sign(userID, homeRegion, tokenType, secret string, issuedAt, e
 		UserID:     userID,
 		HomeRegion: homeRegion,
 		TokenType:  tokenType,
+		SessionID:  sessionID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   userID,
 			ID:        jti,

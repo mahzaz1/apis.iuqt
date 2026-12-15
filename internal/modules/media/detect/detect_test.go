@@ -109,7 +109,6 @@ func TestDetectRejectsUnknownAndMisleading(t *testing.T) {
 
 	cases := [][]byte{
 		[]byte("not a media file"),
-		[]byte("%PDF-1.4"),
 		[]byte{0x00, 0x01, 0x02, 0x03},
 		{},
 		[]byte{0x1A, 0x45, 0xDF, 0xA3, 'x', 'y'}, // EBML without codec markers
@@ -120,6 +119,17 @@ func TestDetectRejectsUnknownAndMisleading(t *testing.T) {
 		if !errors.Is(err, ErrUnsupportedType) {
 			t.Fatalf("case %d: expected ErrUnsupportedType, got %v", i, err)
 		}
+	}
+}
+
+func TestDetectPDFDocument(t *testing.T) {
+	t.Parallel()
+	got, err := Detect([]byte("%PDF-1.7\n%âãÏÓ"))
+	if err != nil {
+		t.Fatalf("Detect PDF: %v", err)
+	}
+	if got.Category != model.CategoryDocument || got.MIMEType != "application/pdf" || got.Ext != ".pdf" {
+		t.Fatalf("got=%+v", got)
 	}
 }
 

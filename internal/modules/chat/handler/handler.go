@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -56,6 +57,27 @@ type editMessageBody struct {
 	Content string `json:"content"`
 }
 
+type pinMessageBody struct {
+	Duration string `json:"duration"`
+}
+
+type forwardMessagesBody struct {
+	SourceConversationID  string   `json:"source_conversation_id"`
+	MessageIDs            []string `json:"message_ids"`
+	TargetUserIDs         []string `json:"target_user_ids"`
+	TargetConversationIDs []string `json:"target_conversation_ids"`
+}
+
+type sendContactMessageBody struct {
+	ContactUserID string `json:"contact_user_id"`
+}
+
+type shareContactBody struct {
+	ContactUserID         string   `json:"contact_user_id"`
+	TargetUserIDs         []string `json:"target_user_ids"`
+	TargetConversationIDs []string `json:"target_conversation_ids"`
+}
+
 type createGroupBody struct {
 	Name         string   `json:"name"`
 	Description  string   `json:"description"`
@@ -87,6 +109,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/chat/conversations", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListConversations)))
 	mux.Handle("GET /api/v1/chat/conversations/archived", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListArchivedConversations)))
 	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/contact", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetPrivateContact)))
+	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/media", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListConversationMedia)))
 	mux.Handle("POST /api/v1/chat/conversations", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.CreateOrGetConversation)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/archive", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ArchiveConversation)))
 	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}/archive", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.UnarchiveConversation)))
@@ -99,7 +122,13 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/media", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMediaMessage)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/read", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.MarkRead)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/delete", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.DeleteMessages)))
+	mux.Handle("POST /api/v1/chat/messages/forward", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ForwardMessages)))
+	mux.Handle("POST /api/v1/chat/messages/share-contact", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ShareContact)))
+	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/contact", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendContactMessage)))
 	mux.Handle("PATCH /api/v1/chat/conversations/{conversation_id}/messages/{message_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.EditMessage)))
+	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/{message_id}/pin", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.PinMessage)))
+	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}/messages/{message_id}/pin", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.UnpinMessage)))
+	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/pins", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListPins)))
 	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.DeleteConversation)))
 	mux.Handle("GET /api/v1/chat/unread-count", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetUnreadCount)))
 
@@ -143,6 +172,29 @@ func (h *Handler) ListArchivedConversations(w http.ResponseWriter, r *http.Reque
 
 	query := r.URL.Query()
 	result, err := h.service.ListArchivedConversations(r.Context(), userID, query.Get("limit"), query.Get("offset"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// ListConversationMedia returns a WhatsApp-style media gallery tab (image/video/audio/document/links).
+func (h *Handler) ListConversationMedia(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	q := r.URL.Query()
+	result, err := h.service.ListConversationMedia(r.Context(), service.ListConversationMediaInput{
+		UserID:           userID,
+		ConversationID:   r.PathValue("conversation_id"),
+		Type:             q.Get("type"),
+		LimitRaw:         q.Get("limit"),
+		CursorRaw:        q.Get("cursor"),
+		IncludeCountsRaw: q.Get("include_counts"),
+	})
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -289,11 +341,15 @@ func (h *Handler) SearchMessages(w http.ResponseWriter, r *http.Request) {
 
 	query := r.URL.Query()
 	result, err := h.service.SearchMessages(r.Context(), service.SearchMessagesInput{
-		UserID:         userID,
-		ConversationID: r.PathValue("conversation_id"),
-		QueryRaw:       query.Get("q"),
-		LimitRaw:       query.Get("limit"),
-		CursorRaw:      query.Get("cursor"),
+		UserID:             userID,
+		ConversationID:     r.PathValue("conversation_id"),
+		QueryRaw:           query.Get("q"),
+		LimitRaw:           query.Get("limit"),
+		CursorRaw:          query.Get("cursor"),
+		DateRaw:            query.Get("date"),
+		DateFromRaw:        query.Get("date_from"),
+		DateToRaw:          query.Get("date_to"),
+		TzOffsetMinutesRaw: query.Get("tz_offset_minutes"),
 	})
 	if err != nil {
 		writeServiceError(w, err)
@@ -353,7 +409,7 @@ func (h *Handler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusCreated, result)
 }
 
-// SendMediaMessage sends an image, video, or audio message referencing previously uploaded media.
+// SendMediaMessage sends an image, video, audio, or document message referencing previously uploaded media.
 func (h *Handler) SendMediaMessage(w http.ResponseWriter, r *http.Request) {
 	senderID, ok := middleware.UserIDFromContext(r.Context())
 	if !ok {
@@ -464,7 +520,164 @@ func (h *Handler) DeleteMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.notifyMessageDeleted(result)
+	if result.PinDrop != nil {
+		h.notifyMessageUnpinned(result.PinDrop)
+	}
 	utils.JSON(w, http.StatusOK, result)
+}
+
+// ForwardMessages copies selected messages to friends / chats with forwarded=true.
+func (h *Handler) ForwardMessages(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req forwardMessagesBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	result, err := h.service.ForwardMessages(r.Context(), service.ForwardMessagesInput{
+		UserID:                userID,
+		SourceConversationID:  req.SourceConversationID,
+		MessageIDs:            req.MessageIDs,
+		TargetUserIDs:         req.TargetUserIDs,
+		TargetConversationIDs: req.TargetConversationIDs,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	for _, target := range result.Targets {
+		for _, msg := range target.Messages {
+			h.notifyOutgoingMessage(msg)
+		}
+	}
+	utils.JSON(w, http.StatusCreated, result)
+}
+
+// ShareContact sends a contact card to one or more friends / chats (WhatsApp-style).
+func (h *Handler) ShareContact(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req shareContactBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	result, err := h.service.ShareContact(r.Context(), service.ShareContactInput{
+		SenderID:              userID,
+		ContactUserID:         req.ContactUserID,
+		TargetUserIDs:         req.TargetUserIDs,
+		TargetConversationIDs: req.TargetConversationIDs,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	for _, target := range result.Targets {
+		for _, msg := range target.Messages {
+			h.notifyOutgoingMessage(msg)
+		}
+	}
+	utils.JSON(w, http.StatusCreated, result)
+}
+
+// SendContactMessage posts a contact card into the current conversation.
+func (h *Handler) SendContactMessage(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req sendContactMessageBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	msg, err := h.service.SendContactMessage(r.Context(), service.SendContactInput{
+		SenderID:       userID,
+		ConversationID: r.PathValue("conversation_id"),
+		ContactUserID:  req.ContactUserID,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyOutgoingMessage(msg)
+	utils.JSON(w, http.StatusCreated, msg)
+}
+
+// PinMessage pins a message for all participants with a duration (24h / 7d / 30d).
+func (h *Handler) PinMessage(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req pinMessageBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	result, err := h.service.PinMessage(r.Context(), service.PinMessageInput{
+		UserID:         userID,
+		ConversationID: r.PathValue("conversation_id"),
+		MessageID:      r.PathValue("message_id"),
+		Duration:       req.Duration,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyMessagePinned(result)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// UnpinMessage removes a shared pin. Any participant may unpin.
+func (h *Handler) UnpinMessage(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.UnpinMessage(r.Context(), service.UnpinMessageInput{
+		UserID:         userID,
+		ConversationID: r.PathValue("conversation_id"),
+		MessageID:      r.PathValue("message_id"),
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyMessageUnpinned(result)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// ListPins returns active shared pins for a conversation.
+func (h *Handler) ListPins(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	items, err := h.service.ListPinnedMessages(r.Context(), userID, r.PathValue("conversation_id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// NotifyPinExpired is used by the pin sweeper to fan out expiry events.
+func (h *Handler) NotifyPinExpired(results []service.PinMessageResult) {
+	for i := range results {
+		h.notifyMessageUnpinned(&results[i])
+	}
 }
 
 // DeleteConversation hides a conversation for the authenticated user only (delete chat for me).
@@ -717,6 +930,72 @@ func (h *Handler) SetMyGroupNickname(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, result)
 }
 
+// notifyOutgoingMessage fans out message.sent to the sender and message.new to recipients
+// (used by HTTP forward; live typing send still goes through the WebSocket client).
+func (h *Handler) notifyOutgoingMessage(msg *service.MessageResponse) {
+	if h.hub == nil || msg == nil {
+		return
+	}
+	sentEnv, err := appws.NewDataEnvelope(appws.EventMessageSent, msg)
+	if err != nil {
+		return
+	}
+	sentPayload, err := appws.EncodeEnvelope(sentEnv)
+	if err != nil {
+		return
+	}
+	if senderID, err := bson.ObjectIDFromHex(msg.SenderID); err == nil {
+		_ = h.hub.SendToUser(senderID, sentPayload)
+	}
+
+	if msg.ReceiverID != "" {
+		newPayload, err := h.service.BuildMessageNewPayload(rContextBackground(), msg)
+		if err != nil {
+			return
+		}
+		newEnv, err := appws.NewDataEnvelope(appws.EventMessageNew, newPayload)
+		if err != nil {
+			return
+		}
+		payload, err := appws.EncodeEnvelope(newEnv)
+		if err != nil {
+			return
+		}
+		if receiverID, err := bson.ObjectIDFromHex(msg.ReceiverID); err == nil {
+			_ = h.hub.SendMessageNewToUser(receiverID, msg.ID, payload)
+		}
+		return
+	}
+
+	senderID, err := bson.ObjectIDFromHex(msg.SenderID)
+	if err != nil {
+		return
+	}
+	recipients, err := h.service.ListGroupRecipientIDs(rContextBackground(), msg.ConversationID, senderID)
+	if err != nil {
+		return
+	}
+	for _, recipientID := range recipients {
+		newPayload, err := h.service.BuildMessageNewPayload(rContextBackground(), msg, recipientID)
+		if err != nil {
+			continue
+		}
+		newEnv, err := appws.NewDataEnvelope(appws.EventMessageNew, newPayload)
+		if err != nil {
+			continue
+		}
+		payload, err := appws.EncodeEnvelope(newEnv)
+		if err != nil {
+			continue
+		}
+		_ = h.hub.SendMessageNewToUser(recipientID, msg.ID, payload)
+	}
+}
+
+func rContextBackground() context.Context {
+	return context.Background()
+}
+
 func (h *Handler) notifyMessageEdited(result *service.EditMessageResult) {
 	if h.hub == nil || result == nil || result.MessageResponse == nil {
 		return
@@ -731,6 +1010,72 @@ func (h *Handler) notifyMessageEdited(result *service.EditMessageResult) {
 	}
 	notified := map[string]struct{}{}
 	for _, raw := range result.ParticipantIDs {
+		if raw == "" {
+			continue
+		}
+		if _, ok := notified[raw]; ok {
+			continue
+		}
+		if oid, err := bson.ObjectIDFromHex(raw); err == nil {
+			_ = h.hub.SendToUser(oid, payload)
+			notified[raw] = struct{}{}
+		}
+	}
+}
+
+func (h *Handler) notifyMessagePinned(result *service.PinMessageResult) {
+	if h.hub == nil || result == nil {
+		return
+	}
+	data := map[string]any{
+		"conversation_id": result.ConversationID,
+		"pinned":          result.Pinned,
+		"pinned_messages": result.PinnedMessages,
+	}
+	if result.MessageID != "" {
+		data["message_id"] = result.MessageID
+	}
+	env, err := appws.NewDataEnvelope(appws.EventMessagePinned, data)
+	if err != nil {
+		return
+	}
+	payload, err := appws.EncodeEnvelope(env)
+	if err != nil {
+		return
+	}
+	h.sendToParticipantIDs(result.ParticipantIDs, payload)
+}
+
+func (h *Handler) notifyMessageUnpinned(result *service.PinMessageResult) {
+	if h.hub == nil || result == nil {
+		return
+	}
+	data := map[string]any{
+		"conversation_id": result.ConversationID,
+		"unpinned":        true,
+		"reason":          result.Reason,
+		"pinned_messages": result.PinnedMessages,
+	}
+	if result.MessageID != "" {
+		data["message_id"] = result.MessageID
+	}
+	if len(result.MessageIDs) > 0 {
+		data["message_ids"] = result.MessageIDs
+	}
+	env, err := appws.NewDataEnvelope(appws.EventMessageUnpinned, data)
+	if err != nil {
+		return
+	}
+	payload, err := appws.EncodeEnvelope(env)
+	if err != nil {
+		return
+	}
+	h.sendToParticipantIDs(result.ParticipantIDs, payload)
+}
+
+func (h *Handler) sendToParticipantIDs(ids []string, payload []byte) {
+	notified := map[string]struct{}{}
+	for _, raw := range ids {
 		if raw == "" {
 			continue
 		}

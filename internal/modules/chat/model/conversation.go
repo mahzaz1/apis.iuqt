@@ -41,6 +41,17 @@ type Conversation struct {
 	// HiddenFor lists user IDs who deleted/hid this chat for themselves only.
 	// Cleared for a user when a new message is posted (chat reappears in their inbox).
 	HiddenFor []bson.ObjectID `bson:"hidden_for,omitempty" json:"hidden_for,omitempty"`
+	// PinnedMessages are conversation-wide (private + group). Visible to all participants.
+	// Anyone may unpin. Entries auto-remove when ExpiresAt passes.
+	PinnedMessages []PinnedMessage `bson:"pinned_messages,omitempty" json:"pinned_messages,omitempty"`
+}
+
+// PinnedMessage is one message pinned in a conversation (WhatsApp-style shared pin).
+type PinnedMessage struct {
+	MessageID bson.ObjectID `bson:"message_id" json:"message_id"`
+	PinnedBy  bson.ObjectID `bson:"pinned_by" json:"pinned_by"`
+	PinnedAt  time.Time     `bson:"pinned_at" json:"pinned_at"`
+	ExpiresAt time.Time     `bson:"expires_at" json:"expires_at"`
 }
 
 // IsActive reports whether the conversation accepts new messages / membership ops.

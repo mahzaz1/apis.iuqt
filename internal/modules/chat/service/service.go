@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	authmodel "apis.iuqt/internal/modules/auth/model"
-	authrepo "apis.iuqt/internal/modules/auth/repository"
 	"apis.iuqt/internal/modules/chat/model"
 	chatrepo "apis.iuqt/internal/modules/chat/repository"
 	mediamodel "apis.iuqt/internal/modules/media/model"
@@ -38,6 +37,8 @@ const (
 	messageCursorSeparator    = "|"
 	// messageEditWindow is how long after send a text message may still be edited.
 	messageEditWindow = 5 * time.Minute
+	// messageDeleteForEveryoneWindow is how long after send the sender may delete for everyone.
+	messageDeleteForEveryoneWindow = 5 * time.Minute
 	// maxAudioDurationSeconds caps optional voice-note duration metadata.
 	maxAudioDurationSeconds = 600
 )
@@ -107,12 +108,18 @@ type ChatStore interface {
 	FriendIDsAmong(ctx context.Context, userID bson.ObjectID, otherIDs []bson.ObjectID) (map[string]bool, error)
 	ListMessagesByConversationAfter(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, after *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
 	ListMessagesByConversationBefore(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, before *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
-	SearchMessagesInConversation(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, query string, before *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
+	SearchMessagesInConversation(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, filter chatrepo.MessageSearchFilter) ([]model.Message, error)
+	ListConversationMediaByTypes(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, messageTypes []string, before *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
+	CountConversationMediaByTypes(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, messageTypes []string) (int64, error)
+	ListConversationLinkMessages(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID, before *chatrepo.MessageCursor, limit int64) ([]model.Message, error)
+	CountConversationLinkMessages(ctx context.Context, conversationID bson.ObjectID, viewerID bson.ObjectID) (int64, error)
 	UserTouchedGroup(ctx context.Context, userID, conversationID bson.ObjectID) (bool, error)
 	EnsureSoftLeftGroupMember(ctx context.Context, conversationID, userID bson.ObjectID) (*model.Conversation, error)
 	SetConversationArchived(ctx context.Context, userID, conversationID bson.ObjectID, archived bool) error
 	SetConversationPinned(ctx context.Context, userID, conversationID bson.ObjectID, pinned bool) error
 	GetConversationUserFlags(ctx context.Context, userID, conversationID bson.ObjectID) (chatrepo.ConversationUserFlags, error)
+	ReplacePinnedMessages(ctx context.Context, conversationID bson.ObjectID, pins []model.PinnedMessage) error
+	SweepExpiredPinnedMessages(ctx context.Context, now time.Time) ([]chatrepo.ExpiredPinnedRemoval, error)
 }
 
 // NicknameLookup loads private contact nicknames for the viewing user.
@@ -124,17 +131,23 @@ type NicknameLookup interface {
 	FindPendingRequest(ctx context.Context, senderID, receiverID bson.ObjectID) (requestID string, found bool, err error)
 }
 
+// UserLookup loads user profiles for message senders and shared contacts.
+type UserLookup interface {
+	FindByID(ctx context.Context, id bson.ObjectID) (*authmodel.User, error)
+	FindByIDs(ctx context.Context, ids []bson.ObjectID) ([]*authmodel.User, error)
+}
+
 // Service holds chat business logic.
 type Service struct {
 	chat      ChatStore
-	users     *authrepo.Repository
+	users     UserLookup
 	online    OnlineChecker
 	media     MediaLookup
 	nicknames NicknameLookup
 }
 
 // New creates a chat service. online, media, and nicknames may be nil when unused.
-func New(chat ChatStore, users *authrepo.Repository, online OnlineChecker, media MediaLookup, nicknames NicknameLookup) *Service {
+func New(chat ChatStore, users UserLookup, online OnlineChecker, media MediaLookup, nicknames NicknameLookup) *Service {
 	return &Service{chat: chat, users: users, online: online, media: media, nicknames: nicknames}
 }
 
@@ -246,14 +259,19 @@ type MessageResponse struct {
 	DurationSeconds  *int                 `json:"duration_seconds,omitempty"`
 	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
 	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
+	SharedContact    *SharedContactView   `json:"shared_contact,omitempty"`
 	Status           string               `json:"status"`
 	// Deleted is true when the sender removed this message for everyone (tombstone).
 	Deleted bool `json:"deleted"`
 	// Edited is true when the sender changed the text content after send.
 	Edited    bool       `json:"edited"`
 	EditedAt  *time.Time `json:"edited_at,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	// Forwarded is true when this message was forwarded (WhatsApp-style).
+	Forwarded bool `json:"forwarded"`
+	// ForwardedManyTimes is true when the forward chain is long (count >= 5).
+	ForwardedManyTimes bool      `json:"forwarded_many_times"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 // SendTextMessage saves a text message in a private or group conversation.
@@ -341,7 +359,16 @@ func (s *Service) SendAudioMessage(ctx context.Context, in SendAudioInput) (*Mes
 	return s.SendMediaMessage(ctx, in)
 }
 
-// SendMediaMessage saves an image, video, or audio message that references previously uploaded media.
+// SendDocumentInput is the authenticated send-document-message command.
+type SendDocumentInput = SendMediaInput
+
+// SendDocumentMessage saves a document message that references previously uploaded media.
+func (s *Service) SendDocumentMessage(ctx context.Context, in SendDocumentInput) (*MessageResponse, error) {
+	in.Type = model.MessageTypeDocument
+	return s.SendMediaMessage(ctx, in)
+}
+
+// SendMediaMessage saves an image, video, audio, or document message that references previously uploaded media.
 // SenderID always comes from authentication context; never from the request body.
 func (s *Service) SendMediaMessage(ctx context.Context, in SendMediaInput) (*MessageResponse, error) {
 	if in.ConversationID == "" {
@@ -511,8 +538,10 @@ func mediaCategoryForMessageType(msgType string) (string, error) {
 		return mediamodel.CategoryVideo, nil
 	case model.MessageTypeAudio:
 		return mediamodel.CategoryAudio, nil
+	case model.MessageTypeDocument:
+		return mediamodel.CategoryDocument, nil
 	default:
-		return "", fmt.Errorf("%w: type must be %q, %q, or %q", ErrInvalidInput, model.MessageTypeImage, model.MessageTypeVideo, model.MessageTypeAudio)
+		return "", fmt.Errorf("%w: type must be %q, %q, %q, or %q", ErrInvalidInput, model.MessageTypeImage, model.MessageTypeVideo, model.MessageTypeAudio, model.MessageTypeDocument)
 	}
 }
 
@@ -560,23 +589,26 @@ type TotalUnreadResponse struct {
 // MessageNewPayload is message.new WebSocket data with conversation unread count.
 // Cursor lets reconnecting clients advance their per-conversation sync watermark.
 type MessageNewPayload struct {
-	ID               string               `json:"id"`
-	ConversationID   string               `json:"conversation_id"`
-	SenderID         string               `json:"sender_id"`
-	Sender           *MessageSender       `json:"sender,omitempty"`
-	ReceiverID       string               `json:"receiver_id,omitempty"`
-	MessageType      string               `json:"message_type"`
-	Content          string               `json:"content"`
-	MediaID          *string              `json:"media_id,omitempty"`
-	URL              *string              `json:"url,omitempty"`
-	DurationSeconds  *int                 `json:"duration_seconds,omitempty"`
-	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
-	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
-	Status           string               `json:"status"`
-	CreatedAt        time.Time            `json:"created_at"`
-	UpdatedAt        time.Time            `json:"updated_at"`
-	UnreadCount      int64                `json:"unread_count"`
-	Cursor           string               `json:"cursor"`
+	ID                 string               `json:"id"`
+	ConversationID     string               `json:"conversation_id"`
+	SenderID           string               `json:"sender_id"`
+	Sender             *MessageSender       `json:"sender,omitempty"`
+	ReceiverID         string               `json:"receiver_id,omitempty"`
+	MessageType        string               `json:"message_type"`
+	Content            string               `json:"content"`
+	MediaID            *string              `json:"media_id,omitempty"`
+	URL                *string              `json:"url,omitempty"`
+	DurationSeconds    *int                 `json:"duration_seconds,omitempty"`
+	ReplyToMessageID   *string              `json:"reply_to_message_id,omitempty"`
+	ReplyTo            *MessageReplyPreview `json:"reply_to,omitempty"`
+	SharedContact      *SharedContactView   `json:"shared_contact,omitempty"`
+	Status             string               `json:"status"`
+	Forwarded          bool                 `json:"forwarded,omitempty"`
+	ForwardedManyTimes bool                 `json:"forwarded_many_times,omitempty"`
+	CreatedAt          time.Time            `json:"created_at"`
+	UpdatedAt          time.Time            `json:"updated_at"`
+	UnreadCount        int64                `json:"unread_count"`
+	Cursor             string               `json:"cursor"`
 }
 
 // MarkReadInput is the authenticated mark-messages-read command.
@@ -604,6 +636,8 @@ type DeleteMessagesResult struct {
 	ForEveryone    bool      `json:"for_everyone"`
 	// ParticipantIDs are conversation participants to notify (for_everyone only).
 	ParticipantIDs []string `json:"-"`
+	// PinDrop is set when delete-for-everyone cleared shared pins.
+	PinDrop *PinMessageResult `json:"-"`
 }
 
 // DeleteMessages hides messages for the caller only, or deletes the caller's own
@@ -655,7 +689,17 @@ func (s *Service) DeleteMessages(ctx context.Context, in DeleteMessagesInput) (*
 		if err := validateMessagesOwnedBySender(in.UserID, messages); err != nil {
 			return nil, err
 		}
+		if err := validateMessagesWithinDeleteForEveryoneWindow(messages, deletedAt); err != nil {
+			return nil, err
+		}
 		if err := s.chat.MarkMessagesDeletedForEveryone(ctx, conversationID, in.UserID, messageIDs, deletedAt); err != nil {
+			if errors.Is(err, chatrepo.ErrMessageNotFound) {
+				return nil, fmt.Errorf("%w: messages can only be deleted for everyone within 5 minutes", ErrForbidden)
+			}
+			return nil, err
+		}
+		pinDrop, err := s.dropPinsForDeletedMessages(ctx, conv, messageIDs)
+		if err != nil {
 			return nil, err
 		}
 		participants := make([]string, 0, len(conv.Participants))
@@ -669,6 +713,7 @@ func (s *Service) DeleteMessages(ctx context.Context, in DeleteMessagesInput) (*
 			UserID:         in.UserID.Hex(),
 			ForEveryone:    true,
 			ParticipantIDs: participants,
+			PinDrop:        pinDrop,
 		}, nil
 	}
 
@@ -702,6 +747,16 @@ func validateMessagesOwnedBySender(senderID bson.ObjectID, messages []model.Mess
 	for _, msg := range messages {
 		if msg.SenderID != senderID {
 			return fmt.Errorf("%w: only your own messages can be deleted for everyone", ErrForbidden)
+		}
+	}
+	return nil
+}
+
+func validateMessagesWithinDeleteForEveryoneWindow(messages []model.Message, now time.Time) error {
+	now = now.UTC()
+	for _, msg := range messages {
+		if now.Sub(msg.CreatedAt.UTC()) > messageDeleteForEveryoneWindow {
+			return fmt.Errorf("%w: messages can only be deleted for everyone within 5 minutes", ErrForbidden)
 		}
 	}
 	return nil
@@ -1049,24 +1104,31 @@ func (s *Service) BuildMessageNewPayload(ctx context.Context, msg *MessageRespon
 	if err != nil {
 		return nil, fmt.Errorf("%w: message id is invalid", ErrInvalidInput)
 	}
+	shared := cloneSharedContactView(msg.SharedContact)
+	if err := s.applySharedContactFriendFlag(ctx, unreadUser, shared); err != nil {
+		return nil, err
+	}
 	return &MessageNewPayload{
-		ID:               msg.ID,
-		ConversationID:   msg.ConversationID,
-		SenderID:         msg.SenderID,
-		Sender:           msg.Sender,
-		ReceiverID:       msg.ReceiverID,
-		MessageType:      msg.MessageType,
-		Content:          msg.Content,
-		MediaID:          msg.MediaID,
-		URL:              msg.URL,
-		DurationSeconds:  msg.DurationSeconds,
-		ReplyToMessageID: msg.ReplyToMessageID,
-		ReplyTo:          msg.ReplyTo,
-		Status:           msg.Status,
-		CreatedAt:        msg.CreatedAt,
-		UpdatedAt:        msg.UpdatedAt,
-		UnreadCount:      unreadCount,
-		Cursor:           encodeMessageCursor(msg.CreatedAt, messageOID),
+		ID:                 msg.ID,
+		ConversationID:     msg.ConversationID,
+		SenderID:           msg.SenderID,
+		Sender:             msg.Sender,
+		ReceiverID:         msg.ReceiverID,
+		MessageType:        msg.MessageType,
+		Content:            msg.Content,
+		MediaID:            msg.MediaID,
+		URL:                msg.URL,
+		DurationSeconds:    msg.DurationSeconds,
+		ReplyToMessageID:   msg.ReplyToMessageID,
+		ReplyTo:            msg.ReplyTo,
+		SharedContact:      shared,
+		Status:             msg.Status,
+		Forwarded:          msg.Forwarded,
+		ForwardedManyTimes: msg.ForwardedManyTimes,
+		CreatedAt:          msg.CreatedAt,
+		UpdatedAt:          msg.UpdatedAt,
+		UnreadCount:        unreadCount,
+		Cursor:             encodeMessageCursor(msg.CreatedAt, messageOID),
 	}, nil
 }
 
@@ -1163,7 +1225,10 @@ type LastMessageSummary struct {
 	// Edited is true when the last message text was edited by the sender.
 	Edited    bool       `json:"edited,omitempty"`
 	EditedAt  *time.Time `json:"edited_at,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
+	Forwarded          bool `json:"forwarded,omitempty"`
+	ForwardedManyTimes bool `json:"forwarded_many_times,omitempty"`
+	SharedContact      *SharedContactView `json:"shared_contact,omitempty"`
+	CreatedAt          time.Time          `json:"created_at"`
 }
 
 // ConversationListItem is one conversation in the authenticated user's inbox list.
@@ -1367,6 +1432,29 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 	if err != nil {
 		return nil, err
 	}
+	contactPeerIDs := make([]bson.ObjectID, 0)
+	contactPeerSeen := map[string]struct{}{}
+	for _, msg := range latestByConversation {
+		if msg == nil || msg.SharedContact == nil || msg.SharedContact.UserID.IsZero() {
+			continue
+		}
+		key := msg.SharedContact.UserID.Hex()
+		if key == userID.Hex() {
+			continue
+		}
+		if _, ok := contactPeerSeen[key]; ok {
+			continue
+		}
+		contactPeerSeen[key] = struct{}{}
+		contactPeerIDs = append(contactPeerIDs, msg.SharedContact.UserID)
+	}
+	contactFriendsByID := map[string]bool{}
+	if len(contactPeerIDs) > 0 {
+		contactFriendsByID, err = s.chat.FriendIDsAmong(ctx, userID, contactPeerIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
 	onlineByUser := s.onlineByIDs(ctx, participantIDs)
 	nickByPeer := map[string]string{}
 	if s.nicknames != nil && len(participantIDs) > 0 {
@@ -1379,10 +1467,18 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 	items := make([]ConversationListItem, 0, len(listed))
 	for _, row := range listed {
 		conv := row.Conversation
+		last := toLastMessageSummary(latestByConversation[conv.ID.Hex()], usersByID)
+		if last != nil && last.SharedContact != nil {
+			if last.SharedContact.UserID == userID.Hex() {
+				last.SharedContact.IsFriend = true
+			} else {
+				last.SharedContact.IsFriend = contactFriendsByID[last.SharedContact.UserID]
+			}
+		}
 		item := ConversationListItem{
 			ConversationID: conv.ID.Hex(),
 			Type:           conv.Type,
-			LastMessage:    toLastMessageSummary(latestByConversation[conv.ID.Hex()], usersByID),
+			LastMessage:    last,
 			Archived:       archivedOnly,
 			Pinned:         row.Pinned,
 		}
@@ -1523,6 +1619,7 @@ func toLastMessageSummary(msg *model.Message, usersByID ...map[string]*authmodel
 		DurationSeconds:  cloneIntPtr(msg.DurationSeconds),
 		SenderID:         msg.SenderID.Hex(),
 		ReplyToMessageID: mediaIDString(msg.ReplyToMessageID),
+		SharedContact:    toSharedContactView(msg.SharedContact),
 		Status:           status,
 		CreatedAt:        msg.CreatedAt,
 	}
@@ -1533,9 +1630,18 @@ func toLastMessageSummary(msg *model.Message, usersByID ...map[string]*authmodel
 		summary.DurationSeconds = nil
 		summary.ReplyToMessageID = nil
 		summary.ReplyTo = nil
+		summary.SharedContact = nil
 	} else if msg.EditedAt != nil {
 		summary.Edited = true
 		summary.EditedAt = msg.EditedAt
+	} else if msg.MessageType == model.MessageTypeDocument && summary.Content == "" {
+		summary.Content = "Document"
+	} else if msg.MessageType == model.MessageTypeContact && summary.Content == "" {
+		summary.Content = contactPreviewLabel(msg.SharedContact)
+	}
+	if !summary.Deleted && (msg.Forwarded || msg.ForwardCount > 0) {
+		summary.Forwarded = true
+		summary.ForwardedManyTimes = forwardedManyTimes(msg.ForwardCount)
 	}
 	var user *authmodel.User
 	if len(usersByID) > 0 && usersByID[0] != nil {
@@ -1561,14 +1667,17 @@ type HistoryMessageItem struct {
 	DurationSeconds  *int                 `json:"duration_seconds,omitempty"`
 	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
 	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
+	SharedContact    *SharedContactView   `json:"shared_contact,omitempty"`
 	Status           string               `json:"status"`
 	// Deleted is true when the sender removed this message for everyone.
 	Deleted bool `json:"deleted"`
 	// Edited is true when the sender changed the text content after send.
 	Edited    bool       `json:"edited"`
 	EditedAt  *time.Time `json:"edited_at,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
-	Cursor    string     `json:"cursor"`
+	Forwarded          bool      `json:"forwarded"`
+	ForwardedManyTimes bool      `json:"forwarded_many_times"`
+	CreatedAt          time.Time `json:"created_at"`
+	Cursor             string    `json:"cursor"`
 }
 
 // MessageHistoryResponse is a cursor-paginated message history page.
@@ -1584,6 +1693,8 @@ type MessageHistoryResponse struct {
 	// Online / LastSeenAt describe the other participant (WhatsApp-style).
 	Online     bool       `json:"online"`
 	LastSeenAt *time.Time `json:"last_seen_at"`
+	// PinnedMessages are shared pins visible to every participant (active only).
+	PinnedMessages []PinnedMessageItem `json:"pinned_messages"`
 }
 
 // MessageAroundResponse is a tight window of messages around a search/jump target.
@@ -1690,6 +1801,14 @@ func (s *Service) ListMessageHistory(ctx context.Context, in ListMessageHistoryI
 	page.CanMessage = meta.CanMessage
 	page.Online = meta.Online
 	page.LastSeenAt = meta.LastSeenAt
+	pins := activePinnedMessages(conv.PinnedMessages, time.Now().UTC())
+	if len(pins) != len(conv.PinnedMessages) {
+		_ = s.chat.ReplacePinnedMessages(ctx, conversationID, pins)
+	}
+	page.PinnedMessages, err = s.buildPinnedMessageItems(ctx, pins)
+	if err != nil {
+		return nil, err
+	}
 	return page, nil
 }
 
@@ -1866,6 +1985,9 @@ func (s *Service) enrichHistoryItems(ctx context.Context, viewerID bson.ObjectID
 			return err
 		}
 	}
+	if err := s.applyHistorySharedContactFriendFlags(ctx, viewerID, items); err != nil {
+		return err
+	}
 	return s.attachHistoryReplies(ctx, viewerID, items)
 }
 
@@ -1922,13 +2044,16 @@ func normalizeHistoryDirection(raw string) (string, error) {
 	}
 }
 
-// MessageSearchResponse is a paginated in-conversation text search page.
+// MessageSearchResponse is a paginated in-conversation search page (text and/or date).
 type MessageSearchResponse struct {
 	Items      []HistoryMessageItem `json:"items"`
 	Limit      int64                `json:"limit"`
 	NextCursor *string              `json:"next_cursor"`
 	HasMore    bool                 `json:"has_more"`
 	Query      string               `json:"query"`
+	Date       *string              `json:"date,omitempty"`
+	DateFrom   *string              `json:"date_from,omitempty"`
+	DateTo     *string              `json:"date_to,omitempty"`
 }
 
 // SearchMessagesInput is the authenticated in-conversation message search query.
@@ -1938,9 +2063,18 @@ type SearchMessagesInput struct {
 	QueryRaw       string
 	LimitRaw       string
 	CursorRaw      string
+	// DateRaw is YYYY-MM-DD for a single calendar day (WhatsApp "search by date").
+	DateRaw string
+	// DateFromRaw / DateToRaw are inclusive YYYY-MM-DD bounds (optional range).
+	DateFromRaw string
+	DateToRaw   string
+	// TzOffsetMinutesRaw shifts calendar-day bounds into the client's local timezone.
+	// Example: Pakistan UTC+5 → "300". Default 0 (UTC).
+	TzOffsetMinutesRaw string
 }
 
-// SearchMessages finds text messages in a conversation matching q (substring, case-insensitive).
+// SearchMessages finds messages by text and/or date in a conversation.
+// Text: substring match on text messages. Date-only: all visible types that day/range.
 // Results are newest-first. Cursor pages to older matches.
 func (s *Service) SearchMessages(ctx context.Context, in SearchMessagesInput) (*MessageSearchResponse, error) {
 	conversationID, err := parseObjectID(in.ConversationID, "conversation_id")
@@ -1948,9 +2082,16 @@ func (s *Service) SearchMessages(ctx context.Context, in SearchMessagesInput) (*
 		return nil, err
 	}
 
-	query, err := normalizeSearchQuery(in.QueryRaw)
+	query, err := normalizeSearchQueryOptional(in.QueryRaw)
 	if err != nil {
 		return nil, err
+	}
+	from, toExclusive, dateMeta, err := parseSearchDateWindow(in)
+	if err != nil {
+		return nil, err
+	}
+	if query == "" && from == nil && toExclusive == nil {
+		return nil, fmt.Errorf("%w: provide q and/or date (or date_from / date_to)", ErrInvalidInput)
 	}
 
 	limit, err := parseLimit(in.LimitRaw, defaultSearchLimit, maxSearchLimit)
@@ -1971,12 +2112,18 @@ func (s *Service) SearchMessages(ctx context.Context, in SearchMessagesInput) (*
 		return nil, err
 	}
 
-	rows, err := s.chat.SearchMessagesInConversation(ctx, conversationID, in.UserID, query, before, limit+1)
+	rows, err := s.chat.SearchMessagesInConversation(ctx, conversationID, in.UserID, chatrepo.MessageSearchFilter{
+		Query:       query,
+		From:        from,
+		ToExclusive: toExclusive,
+		Before:      before,
+		Limit:       limit + 1,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	page := buildMessageSearchPage(rows, limit, query)
+	page := buildMessageSearchPage(rows, limit, query, dateMeta)
 	if err := s.attachHistorySenders(ctx, page.Items); err != nil {
 		return nil, err
 	}
@@ -1987,9 +2134,20 @@ func (s *Service) SearchMessages(ctx context.Context, in SearchMessagesInput) (*
 }
 
 func normalizeSearchQuery(raw string) (string, error) {
-	q := strings.TrimSpace(raw)
+	q, err := normalizeSearchQueryOptional(raw)
+	if err != nil {
+		return "", err
+	}
 	if q == "" {
 		return "", fmt.Errorf("%w: q is required", ErrInvalidInput)
+	}
+	return q, nil
+}
+
+func normalizeSearchQueryOptional(raw string) (string, error) {
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		return "", nil
 	}
 	// Collapse internal whitespace so "hello   world" matches "hello world".
 	q = strings.Join(strings.FieldsFunc(q, unicode.IsSpace), " ")
@@ -2002,7 +2160,84 @@ func normalizeSearchQuery(raw string) (string, error) {
 	return q, nil
 }
 
-func buildMessageSearchPage(rows []model.Message, limit int64, query string) *MessageSearchResponse {
+type searchDateMeta struct {
+	Date     *string
+	DateFrom *string
+	DateTo   *string
+}
+
+func parseSearchDateWindow(in SearchMessagesInput) (from, toExclusive *time.Time, meta searchDateMeta, err error) {
+	tzOffset, err := parseTzOffsetMinutes(in.TzOffsetMinutesRaw)
+	if err != nil {
+		return nil, nil, meta, err
+	}
+	loc := time.FixedZone("client", tzOffset*60)
+
+	date := strings.TrimSpace(in.DateRaw)
+	dateFrom := strings.TrimSpace(in.DateFromRaw)
+	dateTo := strings.TrimSpace(in.DateToRaw)
+
+	if date != "" {
+		start, err := parseCalendarDate(date, loc)
+		if err != nil {
+			return nil, nil, meta, fmt.Errorf("%w: date must be YYYY-MM-DD", ErrInvalidInput)
+		}
+		end := start.Add(24 * time.Hour)
+		meta.Date = optionalString(date)
+		return &start, &end, meta, nil
+	}
+
+	if dateFrom == "" && dateTo == "" {
+		return nil, nil, meta, nil
+	}
+
+	if dateFrom != "" {
+		start, err := parseCalendarDate(dateFrom, loc)
+		if err != nil {
+			return nil, nil, meta, fmt.Errorf("%w: date_from must be YYYY-MM-DD", ErrInvalidInput)
+		}
+		from = &start
+		meta.DateFrom = optionalString(dateFrom)
+	}
+	if dateTo != "" {
+		day, err := parseCalendarDate(dateTo, loc)
+		if err != nil {
+			return nil, nil, meta, fmt.Errorf("%w: date_to must be YYYY-MM-DD", ErrInvalidInput)
+		}
+		end := day.Add(24 * time.Hour)
+		toExclusive = &end
+		meta.DateTo = optionalString(dateTo)
+	}
+	if from != nil && toExclusive != nil && !from.Before(*toExclusive) {
+		return nil, nil, meta, fmt.Errorf("%w: date_from must be on or before date_to", ErrInvalidInput)
+	}
+	return from, toExclusive, meta, nil
+}
+
+func parseCalendarDate(raw string, loc *time.Location) (time.Time, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
+	return time.ParseInLocation("2006-01-02", raw, loc)
+}
+
+func parseTzOffsetMinutes(raw string) (int, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%w: tz_offset_minutes must be an integer", ErrInvalidInput)
+	}
+	// Allow ±14 hours in minutes.
+	if n < -14*60 || n > 14*60 {
+		return 0, fmt.Errorf("%w: tz_offset_minutes out of range", ErrInvalidInput)
+	}
+	return n, nil
+}
+
+func buildMessageSearchPage(rows []model.Message, limit int64, query string, meta searchDateMeta) *MessageSearchResponse {
 	hasMore := int64(len(rows)) > limit
 	if hasMore {
 		rows = rows[:limit]
@@ -2025,6 +2260,9 @@ func buildMessageSearchPage(rows []model.Message, limit int64, query string) *Me
 		Limit:      limit,
 		NextCursor: nextCursor,
 		HasMore:    hasMore,
+		Date:       meta.Date,
+		DateFrom:   meta.DateFrom,
+		DateTo:     meta.DateTo,
 		Query:      query,
 	}
 }
@@ -2092,6 +2330,9 @@ func (s *Service) messageResponseWithSender(ctx context.Context, msg *model.Mess
 		}
 	}
 	if err := s.attachMessageReplyPreview(ctx, msg.SenderID, resp); err != nil {
+		return nil, err
+	}
+	if err := s.applySharedContactFriendFlag(ctx, msg.SenderID, resp.SharedContact); err != nil {
 		return nil, err
 	}
 	return resp, nil
@@ -2314,18 +2555,35 @@ func replyPreviewFromMessage(msg model.Message, user *authmodel.User) *MessageRe
 			Deleted:     true,
 		}
 	}
+	content := msg.Content
+	if msg.MessageType == model.MessageTypeContact && content == "" {
+		content = contactPreviewLabel(msg.SharedContact)
+	}
 	preview := &MessageReplyPreview{
 		MessageID:   msg.ID.Hex(),
 		SenderID:    msg.SenderID.Hex(),
 		Sender:      toMessageSender(msg.SenderID, user),
 		MessageType: msg.MessageType,
-		Content:     truncateReplyContent(msg.Content),
+		Content:     truncateReplyContent(content),
 		MediaID:     mediaIDString(msg.MediaID),
 	}
 	if preview.MediaID != nil {
 		preview.URL = mediaURLString(*preview.MediaID)
 	}
 	return preview
+}
+
+func contactPreviewLabel(c *model.SharedContact) string {
+	if c == nil {
+		return "Contact"
+	}
+	if c.DisplayName != nil && strings.TrimSpace(*c.DisplayName) != "" {
+		return "Contact: " + strings.TrimSpace(*c.DisplayName)
+	}
+	if c.Username != nil && strings.TrimSpace(*c.Username) != "" {
+		return "Contact: @" + strings.TrimSpace(*c.Username)
+	}
+	return "Contact"
 }
 
 func truncateReplyContent(content string) string {
@@ -2470,6 +2728,7 @@ func toHistoryMessageItem(msg model.Message) HistoryMessageItem {
 		MediaID:          mediaIDString(msg.MediaID),
 		DurationSeconds:  cloneIntPtr(msg.DurationSeconds),
 		ReplyToMessageID: mediaIDString(msg.ReplyToMessageID),
+		SharedContact:    toSharedContactView(msg.SharedContact),
 		Status:           msg.Status,
 		CreatedAt:        msg.CreatedAt,
 		Cursor:           encodeMessageCursor(msg.CreatedAt, msg.ID),
@@ -2485,11 +2744,16 @@ func toHistoryMessageItem(msg model.Message) HistoryMessageItem {
 		item.DurationSeconds = nil
 		item.ReplyToMessageID = nil
 		item.ReplyTo = nil
+		item.SharedContact = nil
 		return item
 	}
 	if msg.EditedAt != nil {
 		item.Edited = true
 		item.EditedAt = msg.EditedAt
+	}
+	if msg.Forwarded || msg.ForwardCount > 0 {
+		item.Forwarded = true
+		item.ForwardedManyTimes = forwardedManyTimes(msg.ForwardCount)
 	}
 	if item.MediaID != nil {
 		item.URL = mediaURLString(*item.MediaID)
@@ -2640,6 +2904,7 @@ func toMessageResponse(msg *model.Message) *MessageResponse {
 		MediaID:          mediaIDString(msg.MediaID),
 		DurationSeconds:  cloneIntPtr(msg.DurationSeconds),
 		ReplyToMessageID: mediaIDString(msg.ReplyToMessageID),
+		SharedContact:    toSharedContactView(msg.SharedContact),
 		Status:           msg.Status,
 		CreatedAt:        msg.CreatedAt,
 		UpdatedAt:        msg.UpdatedAt,
@@ -2655,11 +2920,16 @@ func toMessageResponse(msg *model.Message) *MessageResponse {
 		resp.DurationSeconds = nil
 		resp.ReplyToMessageID = nil
 		resp.ReplyTo = nil
+		resp.SharedContact = nil
 		return resp
 	}
 	if msg.EditedAt != nil {
 		resp.Edited = true
 		resp.EditedAt = msg.EditedAt
+	}
+	if msg.Forwarded || msg.ForwardCount > 0 {
+		resp.Forwarded = true
+		resp.ForwardedManyTimes = forwardedManyTimes(msg.ForwardCount)
 	}
 	if resp.MediaID != nil {
 		resp.URL = mediaURLString(*resp.MediaID)

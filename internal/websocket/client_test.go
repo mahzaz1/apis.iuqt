@@ -45,7 +45,7 @@ type stubChat struct {
 	readResp  *service.ReadReceipt
 	readErr   error
 
-	newUnread  int64
+	newUnread       int64
 	groupRecipients []bson.ObjectID
 }
 
@@ -127,6 +127,33 @@ func (s *stubChat) MarkGroupMessageDelivered(ctx context.Context, messageID stri
 		return &cp, nil
 	}
 	return &service.DeliveredReceipt{Changed: false}, nil
+}
+
+func (s *stubChat) MarkMessagesDelivered(ctx context.Context, in service.MarkDeliveredInput) (*service.DeliveredBatchReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deliverCalls += len(in.MessageIDs)
+	if len(in.MessageIDs) > 0 {
+		s.deliverID = in.MessageIDs[0]
+	}
+	if s.deliverErr != nil {
+		return nil, s.deliverErr
+	}
+	if s.deliverResp != nil && s.deliverResp.Changed {
+		cp := *s.deliverResp
+		cp.UserID = in.RecipientID.Hex()
+		return &service.DeliveredBatchReceipt{
+			ConversationID: in.ConversationID,
+			MessageIDs:     []string{cp.MessageID},
+			DeliveredAt:    cp.DeliveredAt,
+			UserID:         in.RecipientID.Hex(),
+			Items:          []service.DeliveredReceipt{cp},
+		}, nil
+	}
+	return &service.DeliveredBatchReceipt{
+		ConversationID: in.ConversationID,
+		UserID:         in.RecipientID.Hex(),
+	}, nil
 }
 
 func (s *stubChat) MarkMessagesRead(ctx context.Context, in service.MarkReadInput) (*service.ReadReceipt, error) {
@@ -581,6 +608,41 @@ func TestHandleMessageSendValidationError(t *testing.T) {
 	if err != nil || env.Type != EventError || env.Error == nil {
 		t.Fatalf("expected error envelope, got %+v err=%v", env, err)
 	}
+}
+
+func TestHandleMessageAckDeliveredNotifiesSender(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub()
+	senderID := bson.NewObjectID()
+	recipientID := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	messageID := bson.NewObjectID()
+
+	sender := &Client{
+		ID: "sender", UserID: senderID, hub: hub,
+		send: make(chan []byte, 2), done: make(chan struct{}), recentNew: map[string]struct{}{},
+	}
+	recipient := &Client{
+		ID: "recipient", UserID: recipientID, hub: hub,
+		send: make(chan []byte, 2), done: make(chan struct{}), recentNew: map[string]struct{}{},
+		chat: &stubChat{
+			deliverResp: &service.DeliveredReceipt{
+				ConversationID: conversationID.Hex(),
+				MessageID:      messageID.Hex(),
+				DeliveredAt:    time.Now().UTC(),
+				SenderID:       senderID.Hex(),
+				Changed:        true,
+			},
+		},
+	}
+	hub.Register(sender)
+	hub.Register(recipient)
+
+	raw := []byte(`{"type":"message.ack_delivered","data":{"conversation_id":"` + conversationID.Hex() + `","message_ids":["` + messageID.Hex() + `"]}}`)
+	recipient.handleIncoming(raw)
+
+	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
 }
 
 func readPayload(t *testing.T, ch <-chan []byte) []byte {

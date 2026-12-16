@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"apis.iuqt/internal/middleware"
 	"apis.iuqt/internal/modules/auth/token"
@@ -19,10 +20,11 @@ import (
 
 // Handler holds HTTP handlers for chat endpoints.
 type Handler struct {
-	service *service.Service
-	tokens  *token.Manager
-	hub     *appws.Hub
-	push    notify.PushSender
+	service  *service.Service
+	tokens   *token.Manager
+	hub      *appws.Hub
+	push     notify.PushSender
+	delivery *notify.DeliveryTracker
 }
 
 // New creates a chat HTTP handler.
@@ -42,18 +44,66 @@ func (h *Handler) SetPush(sender notify.PushSender) {
 	}
 }
 
+// SetDeliveryTracker enables WhatsApp-like double-grey ticks after JPush 送达.
+func (h *Handler) SetDeliveryTracker(tracker *notify.DeliveryTracker) {
+	if h == nil {
+		return
+	}
+	h.delivery = tracker
+}
+
 // PushNewMessage implements appws.MessagePushNotifier for offline recipients.
+// Tracks JPush msg_id so device 送达 can upgrade ticks without Flutter running.
 func (h *Handler) PushNewMessage(recipientID bson.ObjectID, msg *service.MessageResponse) {
+	h.pushChatMessage(recipientID, msg, true)
+}
+
+// PushNewMessageTray implements TrayMessagePushNotifier (WS already marked delivered).
+func (h *Handler) PushNewMessageTray(recipientID bson.ObjectID, msg *service.MessageResponse) {
+	h.pushChatMessage(recipientID, msg, false)
+}
+
+func (h *Handler) pushChatMessage(recipientID bson.ObjectID, msg *service.MessageResponse, trackDelivery bool) {
 	if h == nil || h.push == nil || msg == nil || recipientID.IsZero() {
 		return
 	}
 	payload := messagePushPayload(msg)
+	payload.UserID = recipientID.Hex()
 	if msg.ReceiverID == "" && h.service != nil {
 		if g, err := h.service.GetGroup(rContextBackground(), recipientID, msg.ConversationID); err == nil && g != nil {
 			payload.GroupName = g.Name
 		}
 	}
-	notify.Async(h.push, []bson.ObjectID{recipientID}, payload)
+	if !trackDelivery || h.delivery == nil {
+		notify.Async(h.push, []bson.ObjectID{recipientID}, payload)
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var receipt *notify.PushReceipt
+		if rs, ok := h.push.(notify.ReceiptPushSender); ok {
+			var err error
+			receipt, err = rs.SendToUsersWithReceipt(ctx, []bson.ObjectID{recipientID}, payload)
+			if err != nil {
+				return
+			}
+		} else {
+			_ = h.push.SendToUsers(ctx, []bson.ObjectID{recipientID}, payload)
+			return
+		}
+		mid, err := bson.ObjectIDFromHex(msg.ID)
+		if err != nil {
+			return
+		}
+		cid, err := bson.ObjectIDFromHex(msg.ConversationID)
+		if err != nil {
+			return
+		}
+		h.delivery.TrackOfflineMessagePush(ctx, recipientID, notify.ConversationMessageRef{
+			MessageID: mid, ConversationID: cid, Group: msg.ReceiverID == "",
+		}, receipt)
+	}()
 }
 
 type createConversationBody struct {
@@ -73,6 +123,10 @@ type sendMediaMessageBody struct {
 }
 
 type markReadBody struct {
+	MessageIDs []string `json:"message_ids"`
+}
+
+type markDeliveredBody struct {
 	MessageIDs []string `json:"message_ids"`
 }
 
@@ -148,6 +202,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/messages/around/{message_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListMessagesAround)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMessage)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/media", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMediaMessage)))
+	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/delivered", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.MarkDelivered)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/read", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.MarkRead)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/delete", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.DeleteMessages)))
 	mux.Handle("POST /api/v1/chat/messages/forward", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ForwardMessages)))
@@ -437,6 +492,7 @@ func (h *Handler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.notifyOutgoingMessage(result)
 	utils.JSON(w, http.StatusCreated, result)
 }
 
@@ -467,7 +523,37 @@ func (h *Handler) SendMediaMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.notifyOutgoingMessage(result)
 	utils.JSON(w, http.StatusCreated, result)
+}
+
+// MarkDelivered acknowledges that the authenticated device received messages
+// (after sync / push open). Push send alone never marks delivered.
+func (h *Handler) MarkDelivered(w http.ResponseWriter, r *http.Request) {
+	recipientID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req markDeliveredBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	result, err := h.service.MarkMessagesDelivered(r.Context(), service.MarkDeliveredInput{
+		RecipientID:    recipientID,
+		ConversationID: r.PathValue("conversation_id"),
+		MessageIDs:     req.MessageIDs,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	h.notifyDeliveredBatch(result)
+	utils.JSON(w, http.StatusOK, result)
 }
 
 // MarkRead marks received messages as read for the authenticated user.
@@ -1056,6 +1142,14 @@ func (h *Handler) notifyOutgoingMessage(msg *service.MessageResponse) {
 		if receiverID, err := bson.ObjectIDFromHex(msg.ReceiverID); err == nil {
 			if h.hub.SendMessageNewToUser(receiverID, msg.ID, payload) == 0 {
 				h.PushNewMessage(receiverID, msg)
+				return
+			}
+			receipt, err := h.service.MarkMessageDelivered(rContextBackground(), msg.ID)
+			if err == nil && receipt != nil && receipt.Changed {
+				h.notifySingleDelivered(receipt)
+			}
+			if h.hub.ShouldPushMessage(receiverID, msg.ConversationID) {
+				h.PushNewMessageTray(receiverID, msg)
 			}
 		}
 		return
@@ -1084,7 +1178,40 @@ func (h *Handler) notifyOutgoingMessage(msg *service.MessageResponse) {
 		}
 		if h.hub.SendMessageNewToUser(recipientID, msg.ID, payload) == 0 {
 			h.PushNewMessage(recipientID, msg)
+			continue
 		}
+		receipt, err := h.service.MarkGroupMessageDelivered(rContextBackground(), msg.ID, recipientID)
+		if err == nil && receipt != nil && receipt.Changed {
+			h.notifySingleDelivered(receipt)
+		}
+		if h.hub.ShouldPushMessage(recipientID, msg.ConversationID) {
+			h.PushNewMessageTray(recipientID, msg)
+		}
+	}
+}
+
+func (h *Handler) notifySingleDelivered(receipt *service.DeliveredReceipt) {
+	if h.hub == nil || receipt == nil || !receipt.Changed || receipt.MessageID == "" {
+		return
+	}
+	data := map[string]any{
+		"conversation_id": receipt.ConversationID,
+		"message_id":      receipt.MessageID,
+		"delivered_at":    receipt.DeliveredAt,
+	}
+	if receipt.UserID != "" {
+		data["user_id"] = receipt.UserID
+	}
+	env, err := appws.NewDataEnvelope(appws.EventMessageDelivered, data)
+	if err != nil {
+		return
+	}
+	payload, err := appws.EncodeEnvelope(env)
+	if err != nil {
+		return
+	}
+	if oid, err := bson.ObjectIDFromHex(receipt.SenderID); err == nil {
+		_ = h.hub.SendToUser(oid, payload)
 	}
 }
 
@@ -1264,6 +1391,37 @@ func (h *Handler) notifyConversationDeleted(result *service.DeleteConversationRe
 	}
 	if oid, err := bson.ObjectIDFromHex(result.UserID); err == nil {
 		_ = h.hub.SendToUser(oid, payload)
+	}
+}
+
+func (h *Handler) notifyDeliveredBatch(result *service.DeliveredBatchReceipt) {
+	if h.hub == nil || result == nil {
+		return
+	}
+	for i := range result.Items {
+		item := result.Items[i]
+		if !item.Changed || item.MessageID == "" {
+			continue
+		}
+		data := map[string]any{
+			"conversation_id": item.ConversationID,
+			"message_id":      item.MessageID,
+			"delivered_at":    item.DeliveredAt,
+		}
+		if item.UserID != "" {
+			data["user_id"] = item.UserID
+		}
+		env, err := appws.NewDataEnvelope(appws.EventMessageDelivered, data)
+		if err != nil {
+			continue
+		}
+		payload, err := appws.EncodeEnvelope(env)
+		if err != nil {
+			continue
+		}
+		if oid, err := bson.ObjectIDFromHex(item.SenderID); err == nil {
+			_ = h.hub.SendToUser(oid, payload)
+		}
 	}
 }
 

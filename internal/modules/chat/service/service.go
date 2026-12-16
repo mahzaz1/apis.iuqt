@@ -645,6 +645,24 @@ type MarkReadInput struct {
 	MessageIDs     []string
 }
 
+// MarkDeliveredInput is the authenticated client delivery-ack command
+// (WhatsApp-style: device confirms receipt; push alone never marks delivered).
+type MarkDeliveredInput struct {
+	RecipientID    bson.ObjectID
+	ConversationID string
+	MessageIDs     []string
+}
+
+// DeliveredBatchReceipt is returned after a client delivery ack (HTTP/WS).
+// MessageIDs lists only messages that transitioned sent → delivered.
+type DeliveredBatchReceipt struct {
+	ConversationID string    `json:"conversation_id"`
+	MessageIDs     []string  `json:"message_ids"`
+	DeliveredAt    time.Time `json:"delivered_at"`
+	UserID         string    `json:"user_id,omitempty"`
+	Items          []DeliveredReceipt `json:"-"`
+}
+
 // DeleteMessagesInput is the authenticated delete command (for me or for everyone).
 type DeleteMessagesInput struct {
 	UserID         bson.ObjectID
@@ -933,6 +951,101 @@ func (s *Service) EnsureSelfConversation(ctx context.Context, userID bson.Object
 	}
 	_, _, err := s.chat.EnsureSelfConversation(ctx, userID)
 	return err
+}
+
+// MarkMessagesDelivered acknowledges receipt of messages on the recipient's device.
+// Used after offline sync / push open / history catch-up. Idempotent.
+// Does not mark read. Never called merely because a push was sent.
+func (s *Service) MarkMessagesDelivered(ctx context.Context, in MarkDeliveredInput) (*DeliveredBatchReceipt, error) {
+	conversationID, err := parseObjectID(in.ConversationID, "conversation_id")
+	if err != nil {
+		return nil, err
+	}
+	if len(in.MessageIDs) == 0 {
+		return nil, fmt.Errorf("%w: message_ids is required", ErrInvalidInput)
+	}
+	if len(in.MessageIDs) > maxReadMessageIDs {
+		return nil, fmt.Errorf("%w: message_ids must contain at most %d items", ErrInvalidInput, maxReadMessageIDs)
+	}
+	messageIDs, err := parseUniqueObjectIDs(in.MessageIDs, "message_ids")
+	if err != nil {
+		return nil, err
+	}
+
+	conv, err := s.chat.FindConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv, err = s.authorizeConversationAccess(ctx, conv, in.RecipientID); err != nil {
+		return nil, err
+	}
+
+	messages, err := s.chat.FindMessagesByIDs(ctx, messageIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(messages) != len(messageIDs) {
+		return nil, ErrMessageNotFound
+	}
+
+	deliveredAt := time.Now().UTC()
+	out := &DeliveredBatchReceipt{
+		ConversationID: conversationID.Hex(),
+		DeliveredAt:    deliveredAt,
+		UserID:         in.RecipientID.Hex(),
+		MessageIDs:     make([]string, 0, len(messageIDs)),
+		Items:          make([]DeliveredReceipt, 0, len(messageIDs)),
+	}
+
+	if conv.Type == model.ConversationTypeGroup {
+		if _, err := validateGroupMessagesForRead(in.RecipientID, conversationID, messages); err != nil {
+			return nil, err
+		}
+		for _, msg := range messages {
+			updated, changed, err := s.chat.MarkGroupReceiptDelivered(ctx, msg.ID, in.RecipientID, deliveredAt)
+			if err != nil {
+				return nil, err
+			}
+			if !changed || updated == nil {
+				continue
+			}
+			idHex := msg.ID.Hex()
+			out.MessageIDs = append(out.MessageIDs, idHex)
+			out.Items = append(out.Items, DeliveredReceipt{
+				ConversationID: conversationID.Hex(),
+				MessageID:      idHex,
+				DeliveredAt:    deliveredAt,
+				UserID:         in.RecipientID.Hex(),
+				SenderID:       msg.SenderID.Hex(),
+				Changed:        true,
+			})
+		}
+		return out, nil
+	}
+
+	if _, err := validateMessagesForRead(in.RecipientID, conversationID, messages); err != nil {
+		return nil, err
+	}
+	for _, msg := range messages {
+		updated, changed, err := s.chat.MarkMessageDelivered(ctx, msg.ID, deliveredAt)
+		if err != nil {
+			return nil, err
+		}
+		if !changed || updated == nil {
+			continue
+		}
+		idHex := updated.ID.Hex()
+		out.MessageIDs = append(out.MessageIDs, idHex)
+		out.Items = append(out.Items, DeliveredReceipt{
+			ConversationID: updated.ConversationID.Hex(),
+			MessageID:      idHex,
+			DeliveredAt:    deliveredAt,
+			UserID:         updated.ReceiverID.Hex(),
+			SenderID:       updated.SenderID.Hex(),
+			Changed:        true,
+		})
+	}
+	return out, nil
 }
 
 // MarkMessageDelivered upgrades a private message from sent to delivered when WS delivery succeeds.

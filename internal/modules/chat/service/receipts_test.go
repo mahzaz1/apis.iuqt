@@ -51,6 +51,29 @@ func TestMarkMessageDeliveredRejectsInvalidID(t *testing.T) {
 	}
 }
 
+func TestMarkMessagesDeliveredRejectsInvalidInput(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{}
+	_, err := svc.MarkMessagesDelivered(t.Context(), MarkDeliveredInput{
+		RecipientID:    bson.NewObjectID(),
+		ConversationID: "bad",
+		MessageIDs:     []string{bson.NewObjectID().Hex()},
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for conversation id, got %v", err)
+	}
+
+	_, err = svc.MarkMessagesDelivered(t.Context(), MarkDeliveredInput{
+		RecipientID:    bson.NewObjectID(),
+		ConversationID: bson.NewObjectID().Hex(),
+		MessageIDs:     nil,
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for empty message_ids, got %v", err)
+	}
+}
+
 func TestAuthorizeConversationAccessForReceipts(t *testing.T) {
 	t.Parallel()
 

@@ -22,7 +22,7 @@ func TestJPushPushSendsRegistrationIDs(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &gotBody)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"msg_id":"1"}`))
+		_, _ = w.Write([]byte(`{"msg_id":"1828256757"}`))
 	}))
 	t.Cleanup(srv.Close)
 
@@ -50,6 +50,66 @@ func TestJPushPushSendsRegistrationIDs(t *testing.T) {
 	ids, _ := aud["registration_id"].([]any)
 	if len(ids) != 1 || ids[0] != "reg-id-1" {
 		t.Fatalf("audience=%v", aud)
+	}
+	opts, _ := gotBody["options"].(map[string]any)
+	if opts["apns_production"] != false {
+		t.Fatalf("default apns_production want false, got %v", opts["apns_production"])
+	}
+	android, _ := gotBody["notification"].(map[string]any)["android"].(map[string]any)
+	if android["priority"] != float64(2) {
+		t.Fatalf("android priority=%v", android["priority"])
+	}
+}
+
+func TestJPushQueryRegistrationDelivery(t *testing.T) {
+	t.Parallel()
+	uid := bson.NewObjectID()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v3/status/message" {
+			t.Fatalf("path=%s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"reg-1":{"status":0},"reg-2":{"status":1}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	sender, err := NewJPushPush(JPushConfig{
+		AppKey: "a", MasterSecret: "s",
+		ReportBase: srv.URL, HTTPClient: srv.Client(),
+	}, &memTokens{tokens: []deviceToken{{UserID: uid, Token: "reg-1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := sender.QueryRegistrationDelivery(context.Background(), "99", []string{"reg-1", "reg-2"})
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+}
+
+func TestJPushAPNsProductionOption(t *testing.T) {
+	t.Parallel()
+
+	uid := bson.NewObjectID()
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	sender, err := NewJPushPush(JPushConfig{
+		AppKey: "a", MasterSecret: "s", APNsProduction: true,
+		APIBase: srv.URL, HTTPClient: srv.Client(),
+	}, &memTokens{tokens: []deviceToken{{UserID: uid, Token: "r1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sender.SendToUsers(context.Background(), []bson.ObjectID{uid}, PushPayload{Type: "new_message"})
+	opts, _ := gotBody["options"].(map[string]any)
+	if opts["apns_production"] != true {
+		t.Fatalf("want apns_production true, got %v", opts["apns_production"])
 	}
 }
 

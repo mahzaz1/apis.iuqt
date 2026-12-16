@@ -135,6 +135,10 @@ func run() error {
 	if err := devicesRepo.EnsureIndexes(indexCtx); err != nil {
 		return fmt.Errorf("devices indexes: %w", err)
 	}
+	pendingPushStore := notify.NewPendingDeliveryStore(mongoDB.Database)
+	if err := pendingPushStore.EnsureIndexes(indexCtx); err != nil {
+		return fmt.Errorf("push delivery indexes: %w", err)
+	}
 
 	otpProvider := otp.NewFixedProvider(cfg.DevPhoneOTP)
 	tokenManager := token.NewManager(token.Config{
@@ -221,13 +225,27 @@ func run() error {
 		fmt.Println("LiveKit not configured (set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET); call start will return 502")
 	}
 
-	pushSender, pushNote := notify.NewPushSender(notify.JPushConfig{
-		AppKey:       cfg.JPushAppKey,
-		MasterSecret: cfg.JPushMasterSecret,
+	pushSender, pushStatus, pushNote := notify.NewPushSender(notify.JPushConfig{
+		AppKey:         cfg.JPushAppKey,
+		MasterSecret:   cfg.JPushMasterSecret,
+		APNsProduction: cfg.JPushAPNsProduction,
+		CallbackURL:    cfg.JPushCallbackURL,
 	}, notify.RepoTokenSource{Repo: devicesRepo})
 	fmt.Println(pushNote)
 	chatHTTP.SetPush(pushSender)
 	social.SetPush(pushSender)
+
+	deliveryTracker := &notify.DeliveryTracker{
+		Store:    pendingPushStore,
+		Status:   pushStatus,
+		Marker:   chatHTTP.DeliveryMarker(),
+		Notifier: chatHTTP,
+	}
+	chatHTTP.SetDeliveryTracker(deliveryTracker)
+	notify.StartDeliveryPoller(ctx, deliveryTracker, 5*time.Second)
+	if cfg.JPushCallbackURL != "" {
+		fmt.Printf("JPush delivery callback enabled (%s)\n", cfg.JPushCallbackURL)
+	}
 
 	authHTTP.SetSessionReplacedHook(func(userID bson.ObjectID, activeSessionID string) {
 		env, err := appws.NewDataEnvelope(appws.EventSessionReplaced, map[string]any{
@@ -265,6 +283,11 @@ func run() error {
 
 	mux := http.NewServeMux()
 	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP, chatHTTP, mediaHTTP, liveHTTP, devicesHTTP, countriesHTTP)
+	(&notify.CallbackHandler{
+		Tracker: deliveryTracker,
+		AppKey:  cfg.JPushAppKey,
+		Secret:  cfg.JPushMasterSecret,
+	}).RegisterRoutes(mux)
 
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,

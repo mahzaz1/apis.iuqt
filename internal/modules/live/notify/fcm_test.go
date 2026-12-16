@@ -133,19 +133,25 @@ func TestFirebasePushSendEachErrorDoesNotFail(t *testing.T) {
 }
 
 func TestNewPushSenderFallsBackWithoutCredentials(t *testing.T) {
-	sender, note := NewPushSender(JPushConfig{}, &memTokens{})
+	sender, querier, note := NewPushSender(JPushConfig{}, &memTokens{})
 	if _, ok := sender.(LoggingPush); !ok {
 		t.Fatalf("expected LoggingPush, got %T (%s)", sender, note)
+	}
+	if querier != nil {
+		t.Fatal("expected nil status querier without credentials")
 	}
 }
 
 func TestNewPushSenderUsesJPushWhenConfigured(t *testing.T) {
-	sender, note := NewPushSender(JPushConfig{
+	sender, querier, note := NewPushSender(JPushConfig{
 		AppKey:       "demo-app-key",
 		MasterSecret: "demo-master-secret",
 	}, &memTokens{})
 	if _, ok := sender.(*JPushPush); !ok {
 		t.Fatalf("expected *JPushPush, got %T note=%s", sender, note)
+	}
+	if querier == nil {
+		t.Fatal("expected status querier")
 	}
 }
 

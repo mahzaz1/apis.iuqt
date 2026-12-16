@@ -7,16 +7,19 @@ import (
 
 // Event type values for the local WebSocket chat protocol.
 const (
-	EventConnectionReady  = "connection.ready"
-	EventMessageSend      = "message.send"
+	EventConnectionReady     = "connection.ready"
+	EventMessageSend         = "message.send"
 	EventMessageSendImage    = "message.send_image"
 	EventMessageSendVideo    = "message.send_video"
 	EventMessageSendAudio    = "message.send_audio"
 	EventMessageSendDocument = "message.send_document"
-	EventMessageSent      = "message.sent"
-	EventMessageNew       = "message.new"
-	EventMessageDelivered = "message.delivered"
-	EventMessageRead      = "message.read"
+	EventMessageSent         = "message.sent"
+	EventMessageNew          = "message.new"
+	EventMessageDelivered    = "message.delivered"
+	// EventMessageAckDelivered is client → server: device confirms it received messages
+	// (after history sync / cold start). Server replies with message.delivered to senders.
+	EventMessageAckDelivered = "message.ack_delivered"
+	EventMessageRead         = "message.read"
 	// EventMessageDeleted: delete-for-me goes only to the deleting user.
 	// Delete-for-everyone (data.for_everyone=true) is pushed to all participants.
 	EventMessageDeleted = "message.deleted"
@@ -25,10 +28,13 @@ const (
 	// EventConversationDeleted is pushed only to the user who hid/deleted a chat for themselves.
 	EventConversationDeleted = "conversation.deleted"
 	EventPresenceUpdate      = "presence.update"
-	EventGroupUpdated        = "group.updated"
-	EventGroupMemberAdded    = "group.member_added"
-	EventGroupMemberRemoved  = "group.member_removed"
-	EventGroupMemberLeft     = "group.member_left"
+	// EventClientVisibility is client → server: app foreground/background + open chat.
+	// Used so minimized / other-screen users still get JPush while viewing a chat suppresses it.
+	EventClientVisibility   = "client.visibility"
+	EventGroupUpdated       = "group.updated"
+	EventGroupMemberAdded   = "group.member_added"
+	EventGroupMemberRemoved = "group.member_removed"
+	EventGroupMemberLeft    = "group.member_left"
 
 	// EventUserProfileUpdated pushes public profile fields (name, username, photo)
 	// to friends and people who share a chat. Private fields are never included.
@@ -100,6 +106,10 @@ type SyncHint struct {
 	HistoryPath string `json:"history_path"`
 	// ConversationsPath lists conversations the client should sync.
 	ConversationsPath string `json:"conversations_path"`
+	// DeliveredPath acknowledges receipt after sync (double grey ticks for the sender).
+	DeliveredPath string `json:"delivered_path"`
+	// ReadPath marks messages read when the user opens the conversation.
+	ReadPath string `json:"read_path"`
 	// UseCursor tells clients to pass their last processed message cursor as ?cursor=.
 	UseCursor bool `json:"use_cursor"`
 	// DedupeBy explains how to merge history pages with live message.new events.
@@ -153,6 +163,22 @@ type MessageSendDocumentData struct {
 type MessageReadData struct {
 	ConversationID string   `json:"conversation_id"`
 	MessageIDs     []string `json:"message_ids"`
+}
+
+// MessageAckDeliveredData is the client payload for message.ack_delivered.
+type MessageAckDeliveredData struct {
+	ConversationID string   `json:"conversation_id"`
+	MessageIDs     []string `json:"message_ids"`
+}
+
+// ClientVisibilityData is the client payload for client.visibility.
+type ClientVisibilityData struct {
+	// AppState is "foreground" or "background". Empty keeps previous / default foreground.
+	AppState string `json:"app_state,omitempty"`
+	// ConversationID is the chat currently open; empty clears active chat.
+	ConversationID string `json:"conversation_id,omitempty"`
+	// ClearConversation when true clears active conversation even if ConversationID is empty.
+	ClearConversation bool `json:"clear_conversation,omitempty"`
 }
 
 // ErrorPayload describes a WebSocket protocol or business error.
@@ -283,6 +309,36 @@ func DecodeMessageReadData(raw json.RawMessage) (*MessageReadData, error) {
 	}
 	if len(data.MessageIDs) == 0 {
 		return nil, fmt.Errorf("message_ids is required")
+	}
+	return &data, nil
+}
+
+// DecodeMessageAckDeliveredData parses message.ack_delivered data.
+func DecodeMessageAckDeliveredData(raw json.RawMessage) (*MessageAckDeliveredData, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("event data is required")
+	}
+	var data MessageAckDeliveredData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, fmt.Errorf("invalid message.ack_delivered data")
+	}
+	if data.ConversationID == "" {
+		return nil, fmt.Errorf("conversation_id is required")
+	}
+	if len(data.MessageIDs) == 0 {
+		return nil, fmt.Errorf("message_ids is required")
+	}
+	return &data, nil
+}
+
+// DecodeClientVisibilityData parses client.visibility data.
+func DecodeClientVisibilityData(raw json.RawMessage) (*ClientVisibilityData, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("event data is required")
+	}
+	var data ClientVisibilityData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, fmt.Errorf("invalid client.visibility data")
 	}
 	return &data, nil
 }

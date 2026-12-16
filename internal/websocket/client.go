@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,10 +33,16 @@ type ChatService interface {
 	SendDocumentMessage(ctx context.Context, in service.SendDocumentInput) (*service.MessageResponse, error)
 	MarkMessageDelivered(ctx context.Context, messageID string) (*service.DeliveredReceipt, error)
 	MarkGroupMessageDelivered(ctx context.Context, messageID string, userID bson.ObjectID) (*service.DeliveredReceipt, error)
+	MarkMessagesDelivered(ctx context.Context, in service.MarkDeliveredInput) (*service.DeliveredBatchReceipt, error)
 	MarkMessagesRead(ctx context.Context, in service.MarkReadInput) (*service.ReadReceipt, error)
 	BuildMessageNewPayload(ctx context.Context, msg *service.MessageResponse, recipientID ...bson.ObjectID) (*service.MessageNewPayload, error)
 	ListGroupRecipientIDs(ctx context.Context, conversationID string, excludeSender bson.ObjectID) ([]bson.ObjectID, error)
 }
+
+const (
+	appStateForeground = "foreground"
+	appStateBackground = "background"
+)
 
 // Client is one authenticated WebSocket connection.
 // Each reconnect creates a new Client with a new Connection ID; Unregister only
@@ -55,6 +62,11 @@ type Client struct {
 	recentMu  sync.Mutex
 	recentNew map[string]struct{}
 	recentOrd []string
+
+	// Visibility controls WhatsApp-like push suppression while viewing a chat.
+	visMu                sync.RWMutex
+	appState             string // foreground (default) | background
+	activeConversationID string
 }
 
 // NewClient creates a client bound to a hub and underlying connection.
@@ -68,6 +80,64 @@ func NewClient(hub *Hub, chat ChatService, userID bson.ObjectID, conn *websocket
 		send:      make(chan []byte, sendBufferSize),
 		done:      make(chan struct{}),
 		recentNew: make(map[string]struct{}),
+		appState:  appStateForeground,
+	}
+}
+
+// IsBackground reports whether this connection marked the app as minimized/background.
+func (c *Client) IsBackground() bool {
+	if c == nil {
+		return false
+	}
+	c.visMu.RLock()
+	defer c.visMu.RUnlock()
+	return c.appState == appStateBackground
+}
+
+// ActiveConversationID returns the chat this connection last reported as open.
+func (c *Client) ActiveConversationID() string {
+	if c == nil {
+		return ""
+	}
+	c.visMu.RLock()
+	defer c.visMu.RUnlock()
+	return c.activeConversationID
+}
+
+// IsViewingConversation reports whether this connection is foregrounded on that chat.
+func (c *Client) IsViewingConversation(conversationID string) bool {
+	if c == nil || strings.TrimSpace(conversationID) == "" {
+		return false
+	}
+	c.visMu.RLock()
+	defer c.visMu.RUnlock()
+	if c.appState == appStateBackground {
+		return false
+	}
+	return c.activeConversationID != "" && c.activeConversationID == conversationID
+}
+
+// SetVisibility updates app foreground/background and optional active conversation.
+func (c *Client) SetVisibility(appState, conversationID string, clearConversation bool) {
+	if c == nil {
+		return
+	}
+	c.visMu.Lock()
+	defer c.visMu.Unlock()
+	switch strings.ToLower(strings.TrimSpace(appState)) {
+	case appStateBackground:
+		c.appState = appStateBackground
+	case appStateForeground:
+		c.appState = appStateForeground
+	case "":
+		// keep previous
+	default:
+		// ignore unknown; keep previous
+	}
+	if clearConversation {
+		c.activeConversationID = ""
+	} else if conversationID != "" {
+		c.activeConversationID = strings.TrimSpace(conversationID)
 	}
 }
 
@@ -166,6 +236,8 @@ func (c *Client) sendConnectionReady() {
 		Sync: SyncHint{
 			HistoryPath:       "/api/v1/chat/conversations/{conversation_id}/messages",
 			ConversationsPath: "/api/v1/chat/conversations",
+			DeliveredPath:     "/api/v1/chat/conversations/{conversation_id}/delivered",
+			ReadPath:          "/api/v1/chat/conversations/{conversation_id}/read",
 			UseCursor:         true,
 			DedupeBy:          "message_id",
 		},
@@ -256,8 +328,12 @@ func (c *Client) handleIncoming(payload []byte) {
 		c.handleMessageSendAudio(env.Data)
 	case EventMessageSendDocument:
 		c.handleMessageSendDocument(env.Data)
+	case EventMessageAckDelivered:
+		c.handleMessageAckDelivered(env.Data)
 	case EventMessageRead:
 		c.handleMessageRead(env.Data)
+	case EventClientVisibility:
+		c.handleClientVisibility(env.Data)
 	default:
 		c.sendError("unsupported_event", "unsupported event type")
 	}
@@ -413,7 +489,7 @@ func (c *Client) dispatchPrivateMessageNew(msg *service.MessageResponse) {
 		return
 	}
 
-	// Offline receivers get zero deliveries; push + history sync cover them.
+	// Offline receivers get zero deliveries; push + history sync / delivery-ack cover them.
 	deliveredCount := c.hub.SendMessageNewToUser(receiverID, msg.ID, payload)
 	if deliveredCount == 0 {
 		c.pushNewMessage(receiverID, msg)
@@ -421,10 +497,13 @@ func (c *Client) dispatchPrivateMessageNew(msg *service.MessageResponse) {
 	}
 
 	receipt, err := c.chat.MarkMessageDelivered(context.Background(), msg.ID)
-	if err != nil || receipt == nil || !receipt.Changed {
-		return
+	if err == nil && receipt != nil && receipt.Changed {
+		c.emitDelivered(receipt)
 	}
-	c.emitDelivered(receipt)
+	// Minimized / other screen: still JPush even though WS delivered (WhatsApp-like).
+	if c.hub != nil && c.hub.ShouldPushMessage(receiverID, msg.ConversationID) {
+		c.pushNewMessageTray(receiverID, msg)
+	}
 }
 
 func (c *Client) dispatchGroupMessageNew(msg *service.MessageResponse) {
@@ -455,15 +534,28 @@ func (c *Client) dispatchGroupMessageNew(msg *service.MessageResponse) {
 			continue
 		}
 		receipt, err := c.chat.MarkGroupMessageDelivered(context.Background(), msg.ID, recipientID)
-		if err != nil || receipt == nil || !receipt.Changed {
-			continue
+		if err == nil && receipt != nil && receipt.Changed {
+			c.emitDelivered(receipt)
 		}
-		c.emitDelivered(receipt)
+		if c.hub != nil && c.hub.ShouldPushMessage(recipientID, msg.ConversationID) {
+			c.pushNewMessageTray(recipientID, msg)
+		}
 	}
 }
 
 func (c *Client) pushNewMessage(recipientID bson.ObjectID, msg *service.MessageResponse) {
 	if c == nil || c.hub == nil || c.hub.messagePush == nil || msg == nil || recipientID.IsZero() {
+		return
+	}
+	c.hub.messagePush.PushNewMessage(recipientID, msg)
+}
+
+func (c *Client) pushNewMessageTray(recipientID bson.ObjectID, msg *service.MessageResponse) {
+	if c == nil || c.hub == nil || c.hub.messagePush == nil || msg == nil || recipientID.IsZero() {
+		return
+	}
+	if tray, ok := c.hub.messagePush.(TrayMessagePushNotifier); ok {
+		tray.PushNewMessageTray(recipientID, msg)
 		return
 	}
 	c.hub.messagePush.PushNewMessage(recipientID, msg)
@@ -494,6 +586,39 @@ func (c *Client) emitDelivered(receipt *service.DeliveredReceipt) {
 		return
 	}
 	_ = c.hub.SendToUser(senderID, deliveredPayload)
+}
+
+func (c *Client) handleClientVisibility(raw []byte) {
+	data, err := DecodeClientVisibilityData(raw)
+	if err != nil {
+		c.sendError("invalid_payload", err.Error())
+		return
+	}
+	c.SetVisibility(data.AppState, data.ConversationID, data.ClearConversation)
+}
+
+func (c *Client) handleMessageAckDelivered(raw []byte) {
+	data, err := DecodeMessageAckDeliveredData(raw)
+	if err != nil {
+		c.sendError("invalid_payload", err.Error())
+		return
+	}
+
+	batch, err := c.chat.MarkMessagesDelivered(context.Background(), service.MarkDeliveredInput{
+		RecipientID:    c.UserID,
+		ConversationID: data.ConversationID,
+		MessageIDs:     data.MessageIDs,
+	})
+	if err != nil {
+		c.sendError(mapServiceErrorCode(err), err.Error())
+		return
+	}
+	if batch == nil || len(batch.Items) == 0 {
+		return
+	}
+	for i := range batch.Items {
+		c.emitDelivered(&batch.Items[i])
+	}
 }
 
 func (c *Client) handleMessageRead(raw []byte) {

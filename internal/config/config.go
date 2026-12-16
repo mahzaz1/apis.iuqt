@@ -75,8 +75,11 @@ type Config struct {
 	CallDisconnectGrace time.Duration
 
 	// JPush (Jiguang) server push — AppKey + Master Secret from the console.
-	JPushAppKey       string
-	JPushMasterSecret string
+	JPushAppKey         string
+	JPushMasterSecret   string
+	JPushAPNsProduction bool
+	// JPushCallbackURL public HTTPS URL for 送达回执 (VIP; must match JPush console).
+	JPushCallbackURL string
 }
 
 // Load reads configuration from the environment.
@@ -192,8 +195,10 @@ func Load() (*Config, error) {
 		CallRingTimeout:     callRingTimeout,
 		CallDisconnectGrace: callDisconnectGrace,
 
-		JPushAppKey:       strings.TrimSpace(os.Getenv("JPUSH_APP_KEY")),
-		JPushMasterSecret: strings.TrimSpace(os.Getenv("JPUSH_MASTER_SECRET")),
+		JPushAppKey:         strings.TrimSpace(os.Getenv("JPUSH_APP_KEY")),
+		JPushMasterSecret:   strings.TrimSpace(os.Getenv("JPUSH_MASTER_SECRET")),
+		JPushAPNsProduction: envBool("JPUSH_APNS_PRODUCTION", false),
+		JPushCallbackURL:    strings.TrimSpace(os.Getenv("JPUSH_CALLBACK_URL")),
 	}
 
 	if cfg.Region == "" {
@@ -275,6 +280,21 @@ func getEnv(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	switch strings.ToLower(raw) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }
 
 func firstNonEmpty(values ...string) string {

@@ -1563,8 +1563,9 @@ func (r *Repository) MarkMessageDelivered(ctx context.Context, messageID bson.Ob
 	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
 	var updated model.Message
 	err := r.messages.FindOneAndUpdate(ctx, bson.M{
-		"_id":    messageID,
-		"status": model.MessageStatusSent,
+		"_id":         messageID,
+		"status":      model.MessageStatusSent,
+		"receiver_id": bson.M{"$exists": true, "$ne": bson.NilObjectID},
 	}, bson.M{
 		"$set": bson.M{
 			"status":       model.MessageStatusDelivered,

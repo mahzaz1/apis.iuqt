@@ -24,6 +24,14 @@ type MessagePushNotifier interface {
 	PushNewMessage(recipientID bson.ObjectID, msg *service.MessageResponse)
 }
 
+// TrayMessagePushNotifier pushes a tray notification while the user already got
+// the message over WebSocket (minimized / other screen). Must NOT treat this as
+// a new delivery-ack path (ticks already updated via WS).
+type TrayMessagePushNotifier interface {
+	MessagePushNotifier
+	PushNewMessageTray(recipientID bson.ObjectID, msg *service.MessageResponse)
+}
+
 // Hub tracks local in-memory WebSocket connections by authenticated user ID.
 // Redis presence (optional) records distributed online state for multi-instance
 // routing decisions. Redis presence alone cannot push bytes to sockets on
@@ -32,12 +40,12 @@ type Hub struct {
 	mu      sync.RWMutex
 	clients map[string]map[*Client]struct{}
 
-	presence     presence.Tracker
-	instanceID   string
-	heartbeat    time.Duration
-	presenceTo   time.Duration
-	observer     PresenceObserver
-	messagePush  MessagePushNotifier
+	presence    presence.Tracker
+	instanceID  string
+	heartbeat   time.Duration
+	presenceTo  time.Duration
+	observer    PresenceObserver
+	messagePush MessagePushNotifier
 }
 
 // HubOptions configures distributed presence integration.
@@ -249,6 +257,40 @@ func (h *Hub) ReplaceUserSessions(userID bson.ObjectID, payload []byte) int {
 		client.Close()
 	}
 	return notified
+}
+
+// ShouldPushMessage reports whether a chat message should also be sent via JPush
+// after WebSocket delivery already succeeded.
+//
+// WhatsApp-like rules:
+//   - no local sockets → push (caller uses offline path instead; still true)
+//   - any device viewing this conversation → no push
+//   - any device explicitly backgrounded → push
+//   - any device foreground on a *different* reported chat → push
+//   - otherwise (foreground, no chat reported) → no push (WS is enough; avoids dupes)
+func (h *Hub) ShouldPushMessage(userID bson.ObjectID, conversationID string) bool {
+	if h == nil {
+		return true
+	}
+	clients := h.snapshot(userID)
+	if len(clients) == 0 {
+		return true
+	}
+	needPush := false
+	for _, client := range clients {
+		if client.IsViewingConversation(conversationID) {
+			return false
+		}
+		if client.IsBackground() {
+			needPush = true
+			continue
+		}
+		// Foreground on another explicitly reported conversation.
+		if active := client.ActiveConversationID(); active != "" && active != conversationID {
+			needPush = true
+		}
+	}
+	return needPush
 }
 
 // SendMessageNewToUser delivers a message.new payload to the user's local

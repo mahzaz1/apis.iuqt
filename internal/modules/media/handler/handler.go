@@ -4,10 +4,15 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"apis.iuqt/internal/middleware"
 	"apis.iuqt/internal/modules/auth/token"
+	"apis.iuqt/internal/modules/media/model"
 	"apis.iuqt/internal/modules/media/service"
 	"apis.iuqt/pkg/utils"
 )
@@ -94,6 +99,7 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(opened.FileSize, 10))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-store")
+	setContentDisposition(w, opened.Category, opened.Filename)
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, opened.Body)
 }
@@ -111,8 +117,43 @@ func (h *Handler) GetPublicProfile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(opened.FileSize, 10))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
+	setContentDisposition(w, opened.Category, opened.Filename)
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, opened.Body)
+}
+
+func setContentDisposition(w http.ResponseWriter, category, filename string) {
+	name := strings.TrimSpace(filename)
+	if name == "" {
+		name = "download"
+	}
+	name = filepath.Base(name)
+	disposition := "inline"
+	if category == model.CategoryDocument {
+		disposition = "attachment"
+	}
+	ascii := sanitizeASCIIFilename(name)
+	header := disposition + `; filename="` + ascii + `"`
+	if ascii != name {
+		header += `; filename*=UTF-8''` + url.PathEscape(name)
+	}
+	w.Header().Set("Content-Disposition", header)
+}
+
+func sanitizeASCIIFilename(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if r < unicode.MaxASCII && r >= 0x20 && r != '"' && r != '\\' && r != ';' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "download"
+	}
+	return out
 }
 
 func writeUploadParseError(w http.ResponseWriter, err error, maxBytes int64) {

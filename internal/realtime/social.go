@@ -7,6 +7,7 @@ import (
 
 	authmodel "apis.iuqt/internal/modules/auth/model"
 	friendsmodel "apis.iuqt/internal/modules/friends/model"
+	"apis.iuqt/internal/modules/live/notify"
 	appws "apis.iuqt/internal/websocket"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -39,11 +40,20 @@ type Social struct {
 	friends FriendsRead
 	users   UsersRead
 	peers   PeersRead
+	push    notify.PushSender
 }
 
 // NewSocial wires live profile and friendship notifications.
 func NewSocial(deliver DeliverFunc, friends FriendsRead, users UsersRead, peers PeersRead) *Social {
 	return &Social{deliver: deliver, friends: friends, users: users, peers: peers}
+}
+
+// SetPush attaches background push for friend request / accept.
+func (s *Social) SetPush(sender notify.PushSender) {
+	if s == nil {
+		return
+	}
+	s.push = sender
 }
 
 // PublicProfile is the only profile shape sent on the socket.
@@ -138,6 +148,12 @@ func (s *Social) RequestReceived(ctx context.Context, senderID, receiverID bson.
 		CanCall:    false,
 		Request:    &card,
 	})
+	notify.Async(s.push, []bson.ObjectID{receiverID}, notify.PushPayload{
+		Type:      notify.TypeFriendRequest,
+		RequestID: requestID,
+		UserID:    senderID.Hex(),
+		UserName:  notify.DisplayName(derefString(card.DisplayName), derefString(card.Username)),
+	})
 }
 
 // RequestAccepted tells both people they are friends and messaging is open.
@@ -153,6 +169,17 @@ func (s *Social) RequestAccepted(ctx context.Context, senderID, receiverID bson.
 	}
 	s.send(senderID, appws.EventFriendRequestAccepted, s.acceptedEvent(ctx, receiverID, requestID, since))
 	s.send(receiverID, appws.EventFriendRequestAccepted, s.acceptedEvent(ctx, senderID, requestID, since))
+	// Original sender needs the offline alert; accepter already acted.
+	accepterName := ""
+	if u := s.publicUser(ctx, receiverID); u != nil {
+		accepterName = notify.DisplayName(u.DisplayName, u.Username)
+	}
+	notify.Async(s.push, []bson.ObjectID{senderID}, notify.PushPayload{
+		Type:      notify.TypeFriendAccepted,
+		RequestID: requestID,
+		UserID:    receiverID.Hex(),
+		UserName:  accepterName,
+	})
 }
 
 // RequestRejected tells both sides the pending request is gone.
@@ -347,4 +374,11 @@ func optionalString(value string) *string {
 	}
 	v := value
 	return &v
+}
+
+func derefString(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
 }

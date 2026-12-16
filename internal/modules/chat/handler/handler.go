@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"apis.iuqt/internal/middleware"
 	"apis.iuqt/internal/modules/auth/token"
 	"apis.iuqt/internal/modules/chat/service"
+	"apis.iuqt/internal/modules/live/notify"
 	appws "apis.iuqt/internal/websocket"
 	"apis.iuqt/pkg/utils"
 
@@ -20,12 +22,38 @@ type Handler struct {
 	service *service.Service
 	tokens  *token.Manager
 	hub     *appws.Hub
+	push    notify.PushSender
 }
 
 // New creates a chat HTTP handler.
 // hub may be nil only in tests that do not exercise WebSocket routes.
 func New(svc *service.Service, tokens *token.Manager, hub *appws.Hub) *Handler {
 	return &Handler{service: svc, tokens: tokens, hub: hub}
+}
+
+// SetPush attaches JPush delivery for offline messages and group membership.
+func (h *Handler) SetPush(sender notify.PushSender) {
+	if h == nil {
+		return
+	}
+	h.push = sender
+	if h.hub != nil {
+		h.hub.SetMessagePush(h)
+	}
+}
+
+// PushNewMessage implements appws.MessagePushNotifier for offline recipients.
+func (h *Handler) PushNewMessage(recipientID bson.ObjectID, msg *service.MessageResponse) {
+	if h == nil || h.push == nil || msg == nil || recipientID.IsZero() {
+		return
+	}
+	payload := messagePushPayload(msg)
+	if msg.ReceiverID == "" && h.service != nil {
+		if g, err := h.service.GetGroup(rContextBackground(), recipientID, msg.ConversationID); err == nil && g != nil {
+			payload.GroupName = g.Name
+		}
+	}
+	notify.Async(h.push, []bson.ObjectID{recipientID}, payload)
 }
 
 type createConversationBody struct {
@@ -129,6 +157,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/{message_id}/pin", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.PinMessage)))
 	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}/messages/{message_id}/pin", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.UnpinMessage)))
 	mux.Handle("GET /api/v1/chat/conversations/{conversation_id}/pins", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListPins)))
+	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/{message_id}/star", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.StarMessage)))
+	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}/messages/{message_id}/star", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.UnstarMessage)))
+	mux.Handle("GET /api/v1/chat/starred-messages", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ListStarredMessages)))
 	mux.Handle("DELETE /api/v1/chat/conversations/{conversation_id}", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.DeleteConversation)))
 	mux.Handle("GET /api/v1/chat/unread-count", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.GetUnreadCount)))
 
@@ -673,6 +704,67 @@ func (h *Handler) ListPins(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+// StarMessage stars a message for the authenticated user only (WhatsApp-style).
+func (h *Handler) StarMessage(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.StarMessage(r.Context(), service.StarMessageInput{
+		UserID:         userID,
+		ConversationID: r.PathValue("conversation_id"),
+		MessageID:      r.PathValue("message_id"),
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyMessageStarred(result)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// UnstarMessage removes the caller's personal star.
+func (h *Handler) UnstarMessage(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	result, err := h.service.UnstarMessage(r.Context(), service.UnstarMessageInput{
+		UserID:         userID,
+		ConversationID: r.PathValue("conversation_id"),
+		MessageID:      r.PathValue("message_id"),
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.notifyMessageStarred(result)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// ListStarredMessages returns the caller's personal starred messages across chats.
+func (h *Handler) ListStarredMessages(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	query := r.URL.Query()
+	result, err := h.service.ListStarredMessages(r.Context(), service.ListStarredMessagesInput{
+		UserID:         userID,
+		ConversationID: query.Get("conversation_id"),
+		LimitRaw:       query.Get("limit"),
+		OffsetRaw:      query.Get("offset"),
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, result)
+}
+
 // NotifyPinExpired is used by the pin sweeper to fan out expiry events.
 func (h *Handler) NotifyPinExpired(results []service.PinMessageResult) {
 	for i := range results {
@@ -962,7 +1054,9 @@ func (h *Handler) notifyOutgoingMessage(msg *service.MessageResponse) {
 			return
 		}
 		if receiverID, err := bson.ObjectIDFromHex(msg.ReceiverID); err == nil {
-			_ = h.hub.SendMessageNewToUser(receiverID, msg.ID, payload)
+			if h.hub.SendMessageNewToUser(receiverID, msg.ID, payload) == 0 {
+				h.PushNewMessage(receiverID, msg)
+			}
 		}
 		return
 	}
@@ -988,7 +1082,9 @@ func (h *Handler) notifyOutgoingMessage(msg *service.MessageResponse) {
 		if err != nil {
 			continue
 		}
-		_ = h.hub.SendMessageNewToUser(recipientID, msg.ID, payload)
+		if h.hub.SendMessageNewToUser(recipientID, msg.ID, payload) == 0 {
+			h.PushNewMessage(recipientID, msg)
+		}
 	}
 }
 
@@ -1071,6 +1167,27 @@ func (h *Handler) notifyMessageUnpinned(result *service.PinMessageResult) {
 		return
 	}
 	h.sendToParticipantIDs(result.ParticipantIDs, payload)
+}
+
+func (h *Handler) notifyMessageStarred(result *service.StarMessageResult) {
+	if h.hub == nil || result == nil {
+		return
+	}
+	eventType := appws.EventMessageStarred
+	if !result.Starred {
+		eventType = appws.EventMessageUnstarred
+	}
+	env, err := appws.NewDataEnvelope(eventType, result)
+	if err != nil {
+		return
+	}
+	payload, err := appws.EncodeEnvelope(env)
+	if err != nil {
+		return
+	}
+	if oid, err := bson.ObjectIDFromHex(result.UserID); err == nil {
+		_ = h.hub.SendToUser(oid, payload)
+	}
 }
 
 func (h *Handler) sendToParticipantIDs(ids []string, payload []byte) {
@@ -1196,7 +1313,7 @@ func (h *Handler) notifyGroupEvent(eventType string, group *service.GroupRespons
 		return
 	}
 	notified := map[string]struct{}{}
-	notify := func(raw string) {
+	notifyUser := func(raw string) {
 		if raw == "" {
 			return
 		}
@@ -1221,13 +1338,90 @@ func (h *Handler) notifyGroupEvent(eventType string, group *service.GroupRespons
 		notified[raw] = struct{}{}
 	}
 	for _, id := range group.Participants {
-		notify(id)
+		notifyUser(id)
 	}
 	for _, id := range group.ChangedUserIDs {
-		notify(id)
+		notifyUser(id)
 	}
 	for _, id := range extraUserIDs {
-		notify(id)
+		notifyUser(id)
+	}
+	h.pushGroupMembership(eventType, group, extraUserIDs)
+}
+
+func (h *Handler) pushGroupMembership(eventType string, group *service.GroupResponse, extraUserIDs []string) {
+	if h == nil || h.push == nil || group == nil {
+		return
+	}
+	var pushType string
+	switch eventType {
+	case appws.EventGroupMemberAdded:
+		pushType = notify.TypeGroupAdded
+	case appws.EventGroupMemberRemoved:
+		pushType = notify.TypeGroupRemoved
+	default:
+		return
+	}
+	targets := make([]bson.ObjectID, 0, len(extraUserIDs))
+	seen := map[string]struct{}{}
+	for _, raw := range extraUserIDs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || raw == group.ActorID {
+			// Skip self-join; actor already knows they joined/created.
+			continue
+		}
+		if _, ok := seen[raw]; ok {
+			continue
+		}
+		oid, err := bson.ObjectIDFromHex(raw)
+		if err != nil {
+			continue
+		}
+		seen[raw] = struct{}{}
+		targets = append(targets, oid)
+	}
+	if len(targets) == 0 {
+		return
+	}
+	notify.Async(h.push, targets, notify.PushPayload{
+		Type:           pushType,
+		ConversationID: group.ID,
+		GroupName:      group.Name,
+		UserID:         group.ActorID,
+	})
+}
+
+func messagePushPayload(msg *service.MessageResponse) notify.PushPayload {
+	if msg == nil {
+		return notify.PushPayload{}
+	}
+	filename := ""
+	if msg.Filename != nil {
+		filename = *msg.Filename
+	}
+	senderName := ""
+	senderID := msg.SenderID
+	if msg.Sender != nil {
+		dn, un := "", ""
+		if msg.Sender.DisplayName != nil {
+			dn = *msg.Sender.DisplayName
+		}
+		if msg.Sender.Username != nil {
+			un = *msg.Sender.Username
+		}
+		senderName = notify.DisplayName(dn, un)
+		if msg.Sender.UserID != "" {
+			senderID = msg.Sender.UserID
+		}
+	}
+	return notify.PushPayload{
+		Type:           notify.TypeNewMessage,
+		ConversationID: msg.ConversationID,
+		MessageID:      msg.ID,
+		MessageType:    msg.MessageType,
+		Preview:        notify.MessagePreviewText(msg.MessageType, msg.Content, filename),
+		SenderID:       senderID,
+		SenderName:     senderName,
 	}
 }
 

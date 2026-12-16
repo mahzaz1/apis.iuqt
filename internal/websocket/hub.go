@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"apis.iuqt/internal/modules/chat/service"
 	"apis.iuqt/internal/presence"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -15,6 +16,12 @@ import (
 type PresenceObserver interface {
 	UserCameOnline(userID bson.ObjectID)
 	UserWentOffline(userID bson.ObjectID, lastSeenAt time.Time)
+}
+
+// MessagePushNotifier delivers a background push when message.new could not be
+// delivered to any local socket (offline / other instance).
+type MessagePushNotifier interface {
+	PushNewMessage(recipientID bson.ObjectID, msg *service.MessageResponse)
 }
 
 // Hub tracks local in-memory WebSocket connections by authenticated user ID.
@@ -30,6 +37,7 @@ type Hub struct {
 	heartbeat    time.Duration
 	presenceTo   time.Duration
 	observer     PresenceObserver
+	messagePush  MessagePushNotifier
 }
 
 // HubOptions configures distributed presence integration.
@@ -68,6 +76,14 @@ func (h *Hub) SetPresenceObserver(observer PresenceObserver) {
 		return
 	}
 	h.observer = observer
+}
+
+// SetMessagePush registers offline message push delivery (JPush). Nil disables it.
+func (h *Hub) SetMessagePush(notifier MessagePushNotifier) {
+	if h == nil {
+		return
+	}
+	h.messagePush = notifier
 }
 
 // Heartbeat returns the local ping / presence refresh interval.

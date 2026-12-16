@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
 
 	"apis.iuqt/internal/modules/media/model"
 )
@@ -16,7 +19,7 @@ const (
 
 var (
 	// ErrUnsupportedType is returned when content cannot be reliably identified
-	// as an allowed image, video, or audio format.
+	// as an allowed image, video, audio, or document format.
 	ErrUnsupportedType = errors.New("unsupported media type")
 )
 
@@ -28,11 +31,14 @@ type Result struct {
 }
 
 // Detect identifies media category and MIME type from file content.
-// It does not trust filenames or client-provided Content-Type values.
-func Detect(header []byte) (*Result, error) {
+// filename is used only as a secondary hint for document formats that share
+// containers (ZIP/OLE) or plain text — never trusted alone over magic bytes.
+func Detect(header []byte, filename string) (*Result, error) {
 	if len(header) == 0 {
 		return nil, fmt.Errorf("%w: empty file", ErrUnsupportedType)
 	}
+
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
 
 	switch {
 	case hasPrefix(header, []byte{0xFF, 0xD8, 0xFF}):
@@ -55,9 +61,112 @@ func Detect(header []byte) (*Result, error) {
 		return detectISOBMFF(header)
 	case hasPrefix(header, []byte("%PDF")):
 		return &Result{Category: model.CategoryDocument, MIMEType: "application/pdf", Ext: ".pdf"}, nil
+	case hasPrefix(header, []byte{0xD0, 0xCF, 0x11, 0xE0}):
+		return detectOLEDocument(ext)
+	case hasPrefix(header, []byte("PK\x03\x04")), hasPrefix(header, []byte("PK\x05\x06")), hasPrefix(header, []byte("PK\x07\x08")):
+		return detectZIPDocument(ext)
+	case hasPrefix(header, []byte("{\\rtf")):
+		return &Result{Category: model.CategoryDocument, MIMEType: "application/rtf", Ext: ".rtf"}, nil
+	case isAllowedTextDocument(header, ext):
+		return textDocumentResult(ext)
 	default:
 		return nil, ErrUnsupportedType
 	}
+}
+
+func detectOLEDocument(ext string) (*Result, error) {
+	switch ext {
+	case ".doc":
+		return &Result{Category: model.CategoryDocument, MIMEType: "application/msword", Ext: ".doc"}, nil
+	case ".xls":
+		return &Result{Category: model.CategoryDocument, MIMEType: "application/vnd.ms-excel", Ext: ".xls"}, nil
+	case ".ppt":
+		return &Result{Category: model.CategoryDocument, MIMEType: "application/vnd.ms-powerpoint", Ext: ".ppt"}, nil
+	default:
+		// Legacy Office compound file without a known allowlisted extension.
+		return nil, fmt.Errorf("%w: unrecognized office document", ErrUnsupportedType)
+	}
+}
+
+func detectZIPDocument(ext string) (*Result, error) {
+	switch ext {
+	case ".docx":
+		return &Result{
+			Category: model.CategoryDocument,
+			MIMEType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			Ext:      ".docx",
+		}, nil
+	case ".xlsx":
+		return &Result{
+			Category: model.CategoryDocument,
+			MIMEType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+			Ext:      ".xlsx",
+		}, nil
+	case ".pptx":
+		return &Result{
+			Category: model.CategoryDocument,
+			MIMEType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+			Ext:      ".pptx",
+		}, nil
+	case ".odt":
+		return &Result{Category: model.CategoryDocument, MIMEType: "application/vnd.oasis.opendocument.text", Ext: ".odt"}, nil
+	case ".ods":
+		return &Result{Category: model.CategoryDocument, MIMEType: "application/vnd.oasis.opendocument.spreadsheet", Ext: ".ods"}, nil
+	case ".odp":
+		return &Result{Category: model.CategoryDocument, MIMEType: "application/vnd.oasis.opendocument.presentation", Ext: ".odp"}, nil
+	default:
+		return nil, fmt.Errorf("%w: unrecognized zip-based document", ErrUnsupportedType)
+	}
+}
+
+func isAllowedTextDocument(header []byte, ext string) bool {
+	switch ext {
+	case ".txt", ".md", ".markdown", ".csv", ".json", ".log", ".rtf":
+		return looksLikeText(header)
+	default:
+		return false
+	}
+}
+
+func textDocumentResult(ext string) (*Result, error) {
+	switch ext {
+	case ".md", ".markdown":
+		return &Result{Category: model.CategoryDocument, MIMEType: "text/markdown", Ext: ".md"}, nil
+	case ".csv":
+		return &Result{Category: model.CategoryDocument, MIMEType: "text/csv", Ext: ".csv"}, nil
+	case ".json":
+		return &Result{Category: model.CategoryDocument, MIMEType: "application/json", Ext: ".json"}, nil
+	case ".rtf":
+		return &Result{Category: model.CategoryDocument, MIMEType: "application/rtf", Ext: ".rtf"}, nil
+	case ".log":
+		return &Result{Category: model.CategoryDocument, MIMEType: "text/plain", Ext: ".log"}, nil
+	default:
+		return &Result{Category: model.CategoryDocument, MIMEType: "text/plain", Ext: ".txt"}, nil
+	}
+}
+
+func looksLikeText(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	// Reject obvious binary: NUL bytes or invalid UTF-8 with high control density.
+	if bytes.IndexByte(b, 0x00) >= 0 {
+		return false
+	}
+	if !utf8.Valid(b) {
+		return false
+	}
+	nonPrintable := 0
+	for _, r := range string(b) {
+		if r == '\n' || r == '\r' || r == '\t' {
+			continue
+		}
+		if r < 0x20 || r == 0x7F {
+			nonPrintable++
+		}
+	}
+	// Allow mostly printable text (WhatsApp-style notes / markdown / csv).
+	return nonPrintable*10 <= len(b)
 }
 
 func isWebP(b []byte) bool {

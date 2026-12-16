@@ -76,6 +76,8 @@ type MediaLookup interface {
 // *chatrepo.Repository implements this interface in production.
 type ChatStore interface {
 	CreatePrivateConversation(ctx context.Context, userA, userB bson.ObjectID) (*model.Conversation, bool, error)
+	EnsureSelfConversation(ctx context.Context, userID bson.ObjectID) (*model.Conversation, bool, error)
+	ClearLastMessageAt(ctx context.Context, conversationID bson.ObjectID) error
 	CreateGroupConversation(ctx context.Context, conv *model.Conversation) (*model.Conversation, error)
 	UpdateGroupMeta(ctx context.Context, conversationID bson.ObjectID, name, description *string, imageMediaID *bson.ObjectID, clearImage bool) (*model.Conversation, error)
 	ReplaceGroupMembership(ctx context.Context, conversationID bson.ObjectID, participants []bson.ObjectID, members []model.GroupMember, active bool) (*model.Conversation, error)
@@ -120,6 +122,12 @@ type ChatStore interface {
 	GetConversationUserFlags(ctx context.Context, userID, conversationID bson.ObjectID) (chatrepo.ConversationUserFlags, error)
 	ReplacePinnedMessages(ctx context.Context, conversationID bson.ObjectID, pins []model.PinnedMessage) error
 	SweepExpiredPinnedMessages(ctx context.Context, now time.Time) ([]chatrepo.ExpiredPinnedRemoval, error)
+	StarMessage(ctx context.Context, userID, conversationID, messageID bson.ObjectID, starredAt time.Time) (*model.StarredMessage, error)
+	UnstarMessage(ctx context.Context, userID, messageID bson.ObjectID) (bool, error)
+	ListStarredMessageIDsAmong(ctx context.Context, userID bson.ObjectID, messageIDs []bson.ObjectID) (map[string]bool, error)
+	ListStarredMessages(ctx context.Context, userID bson.ObjectID, conversationID *bson.ObjectID, limit, offset int64) ([]model.StarredMessage, int64, error)
+	DeleteStarsForUserMessages(ctx context.Context, userID bson.ObjectID, messageIDs []bson.ObjectID) error
+	DeleteStarsForUserConversation(ctx context.Context, userID, conversationID bson.ObjectID) error
 }
 
 // NicknameLookup loads private contact nicknames for the viewing user.
@@ -256,6 +264,9 @@ type MessageResponse struct {
 	Content          string               `json:"content"`
 	MediaID          *string              `json:"media_id,omitempty"`
 	URL              *string              `json:"url,omitempty"`
+	Filename         *string              `json:"filename,omitempty"`
+	MIMEType         *string              `json:"mime_type,omitempty"`
+	FileSize         *int64               `json:"file_size,omitempty"`
 	DurationSeconds  *int                 `json:"duration_seconds,omitempty"`
 	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
 	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
@@ -269,9 +280,11 @@ type MessageResponse struct {
 	// Forwarded is true when this message was forwarded (WhatsApp-style).
 	Forwarded bool `json:"forwarded"`
 	// ForwardedManyTimes is true when the forward chain is long (count >= 5).
-	ForwardedManyTimes bool      `json:"forwarded_many_times"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ForwardedManyTimes bool `json:"forwarded_many_times"`
+	// Starred is true when the authenticated viewer starred this message (private).
+	Starred   bool      `json:"starred,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // SendTextMessage saves a text message in a private or group conversation.
@@ -471,6 +484,13 @@ func (s *Service) persistMessage(ctx context.Context, conv *model.Conversation, 
 		if errSave != nil {
 			return nil, errSave
 		}
+	case model.ConversationTypeSelf:
+		// Notes-to-self: no peer, no friendship check, no receiver/unread.
+		var errSave error
+		saved, errSave = s.chat.SaveMessage(ctx, msg)
+		if errSave != nil {
+			return nil, errSave
+		}
 	case model.ConversationTypeGroup:
 		recipients := make([]bson.ObjectID, 0, len(conv.Members))
 		for _, id := range conv.ActiveMemberIDs() {
@@ -513,6 +533,13 @@ func authorizeSendableConversation(conv *model.Conversation, senderID bson.Objec
 		}
 		if len(conv.Participants) != 2 {
 			return fmt.Errorf("%w: private conversation must have exactly two participants", ErrInvalidInput)
+		}
+	case model.ConversationTypeSelf:
+		if !isParticipant(conv.Participants, senderID) {
+			return ErrForbidden
+		}
+		if len(conv.Participants) != 1 || conv.Participants[0] != senderID {
+			return fmt.Errorf("%w: self conversation must belong to the sender only", ErrInvalidInput)
 		}
 	case model.ConversationTypeGroup:
 		// Former members / inactive groups stay readable but cannot send → 403 (not 404).
@@ -720,6 +747,7 @@ func (s *Service) DeleteMessages(ctx context.Context, in DeleteMessagesInput) (*
 	if err := s.chat.MarkMessagesDeletedForUser(ctx, conversationID, in.UserID, messageIDs, deletedAt); err != nil {
 		return nil, err
 	}
+	_ = s.chat.DeleteStarsForUserMessages(ctx, in.UserID, messageIDs)
 	return &DeleteMessagesResult{
 		ConversationID: conversationID.Hex(),
 		MessageIDs:     ids,
@@ -860,6 +888,9 @@ type DeleteConversationResult struct {
 // DeleteConversationForMe hides a private or group chat for the authenticated user only.
 // Existing messages are also hidden for that user. Other participants are unaffected.
 // A later new message clears the hide so the chat can reappear in their inbox.
+//
+// Self (notes) chats cannot be removed from the inbox: messages are cleared for the
+// owner, but the conversation document stays listed.
 func (s *Service) DeleteConversationForMe(ctx context.Context, userID bson.ObjectID, conversationIDRaw string) (*DeleteConversationResult, error) {
 	conversationID, err := parseObjectID(conversationIDRaw, "conversation_id")
 	if err != nil {
@@ -878,7 +909,12 @@ func (s *Service) DeleteConversationForMe(ctx context.Context, userID bson.Objec
 	if err := s.chat.MarkAllMessagesDeletedForUser(ctx, conversationID, userID, deletedAt); err != nil {
 		return nil, err
 	}
-	if err := s.chat.HideConversationForUser(ctx, conversationID, userID); err != nil {
+	_ = s.chat.DeleteStarsForUserConversation(ctx, userID, conversationID)
+	if conv.Type == model.ConversationTypeSelf {
+		if err := s.chat.ClearLastMessageAt(ctx, conversationID); err != nil {
+			return nil, err
+		}
+	} else if err := s.chat.HideConversationForUser(ctx, conversationID, userID); err != nil {
 		return nil, err
 	}
 
@@ -887,6 +923,16 @@ func (s *Service) DeleteConversationForMe(ctx context.Context, userID bson.Objec
 		DeletedAt:      deletedAt,
 		UserID:         userID.Hex(),
 	}, nil
+}
+
+// EnsureSelfConversation creates the permanent notes-to-self chat if missing.
+// Called after registration and as a list backfill for existing accounts.
+func (s *Service) EnsureSelfConversation(ctx context.Context, userID bson.ObjectID) error {
+	if userID.IsZero() {
+		return fmt.Errorf("%w: user id is required", ErrInvalidInput)
+	}
+	_, _, err := s.chat.EnsureSelfConversation(ctx, userID)
+	return err
 }
 
 // MarkMessageDelivered upgrades a private message from sent to delivered when WS delivery succeeds.
@@ -1212,6 +1258,9 @@ type LastMessageSummary struct {
 	Content          string               `json:"content"`
 	MessageType      string               `json:"message_type"`
 	MediaID          *string              `json:"media_id,omitempty"`
+	Filename         *string              `json:"filename,omitempty"`
+	MIMEType         *string              `json:"mime_type,omitempty"`
+	FileSize         *int64               `json:"file_size,omitempty"`
 	DurationSeconds  *int                 `json:"duration_seconds,omitempty"`
 	SenderID         string               `json:"sender_id"`
 	Sender           *MessageSender       `json:"sender,omitempty"`
@@ -1352,6 +1401,11 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 		return nil, err
 	}
 
+	// Backfill notes-to-self for accounts created before self-chat existed.
+	if err := s.EnsureSelfConversation(ctx, userID); err != nil {
+		return nil, err
+	}
+
 	listed, total, err := s.chat.ListConversationsByUser(ctx, userID, limit, offset, archivedOnly)
 	if err != nil {
 		return nil, err
@@ -1379,6 +1433,7 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 	privateIDs := make([]bson.ObjectID, 0, len(listed))
 	groupIDs := make([]bson.ObjectID, 0, len(listed))
 	participantIDs := make([]bson.ObjectID, 0, len(listed))
+	selfNeedsProfile := false
 	for _, row := range listed {
 		conv := row.Conversation
 		conversationIDs = append(conversationIDs, conv.ID)
@@ -1388,9 +1443,14 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 			if other, ok := otherParticipant(conv.Participants, userID); ok {
 				participantIDs = append(participantIDs, other)
 			}
+		case model.ConversationTypeSelf:
+			selfNeedsProfile = true
 		case model.ConversationTypeGroup:
 			groupIDs = append(groupIDs, conv.ID)
 		}
+	}
+	if selfNeedsProfile {
+		participantIDs = append(participantIDs, userID)
 	}
 
 	latestByConversation, err := s.chat.FindLatestMessagesByConversationIDs(ctx, conversationIDs, userID)
@@ -1495,6 +1555,11 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 			item.Participant = &participant
 			item.UnreadCount = privateUnread[conv.ID.Hex()]
 			item.CanMessage = canMessageByUser[otherID.Hex()]
+		case model.ConversationTypeSelf:
+			participant := toPublicParticipant(userID, usersByID[userID.Hex()], onlineByUser[userID.Hex()])
+			item.Participant = &participant
+			item.UnreadCount = 0
+			item.CanMessage = true
 		case model.ConversationTypeGroup:
 			item.Name = conv.Name
 			item.Description = conv.Description
@@ -1517,6 +1582,9 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 	if err := s.attachLastMessageReplies(ctx, items); err != nil {
 		return nil, err
 	}
+	if err := s.attachLastMessageMediaMeta(ctx, items); err != nil {
+		return nil, err
+	}
 
 	return &ConversationListResponse{
 		Items:  items,
@@ -1524,6 +1592,44 @@ func (s *Service) listConversationsFiltered(ctx context.Context, userID bson.Obj
 		Offset: offset,
 		Total:  total,
 	}, nil
+}
+
+// attachLastMessageMediaMeta fills filename/mime/size on document (and other media) previews.
+func (s *Service) attachLastMessageMediaMeta(ctx context.Context, items []ConversationListItem) error {
+	if s == nil || s.media == nil || len(items) == 0 {
+		return nil
+	}
+	for i := range items {
+		last := items[i].LastMessage
+		if last == nil || last.Deleted || last.MediaID == nil {
+			continue
+		}
+		oid, err := bson.ObjectIDFromHex(*last.MediaID)
+		if err != nil {
+			continue
+		}
+		media, err := s.media.FindByID(ctx, oid)
+		if err != nil {
+			return err
+		}
+		if media == nil {
+			continue
+		}
+		if media.OriginalFilename != "" {
+			last.Filename = optionalString(media.OriginalFilename)
+			if last.MessageType == model.MessageTypeDocument && last.Content == "" {
+				last.Content = media.OriginalFilename
+			}
+		}
+		if media.MIMEType != "" {
+			last.MIMEType = optionalString(media.MIMEType)
+		}
+		if media.FileSize > 0 {
+			size := media.FileSize
+			last.FileSize = &size
+		}
+	}
+	return nil
 }
 
 func (s *Service) usersByID(ctx context.Context, ids []bson.ObjectID) (map[string]*authmodel.User, error) {
@@ -1634,8 +1740,6 @@ func toLastMessageSummary(msg *model.Message, usersByID ...map[string]*authmodel
 	} else if msg.EditedAt != nil {
 		summary.Edited = true
 		summary.EditedAt = msg.EditedAt
-	} else if msg.MessageType == model.MessageTypeDocument && summary.Content == "" {
-		summary.Content = "Document"
 	} else if msg.MessageType == model.MessageTypeContact && summary.Content == "" {
 		summary.Content = contactPreviewLabel(msg.SharedContact)
 	}
@@ -1664,6 +1768,9 @@ type HistoryMessageItem struct {
 	Content          string               `json:"content"`
 	MediaID          *string              `json:"media_id,omitempty"`
 	URL              *string              `json:"url,omitempty"`
+	Filename         *string              `json:"filename,omitempty"`
+	MIMEType         *string              `json:"mime_type,omitempty"`
+	FileSize         *int64               `json:"file_size,omitempty"`
 	DurationSeconds  *int                 `json:"duration_seconds,omitempty"`
 	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
 	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
@@ -1676,8 +1783,10 @@ type HistoryMessageItem struct {
 	EditedAt  *time.Time `json:"edited_at,omitempty"`
 	Forwarded          bool      `json:"forwarded"`
 	ForwardedManyTimes bool      `json:"forwarded_many_times"`
-	CreatedAt          time.Time `json:"created_at"`
-	Cursor             string    `json:"cursor"`
+	// Starred is true when this viewer starred the message (private; peers never see it).
+	Starred   bool      `json:"starred,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	Cursor    string    `json:"cursor"`
 }
 
 // MessageHistoryResponse is a cursor-paginated message history page.
@@ -1940,6 +2049,8 @@ func (s *Service) conversationViewMeta(ctx context.Context, conv *model.Conversa
 				}
 			}
 		}
+	case model.ConversationTypeSelf:
+		meta.CanMessage = isParticipant(conv.Participants, userID)
 	case model.ConversationTypeGroup:
 		meta.CanMessage = conv.IsActive() && conv.IsActiveMember(userID)
 	}
@@ -1978,6 +2089,9 @@ func (s *Service) enrichHistoryItems(ctx context.Context, viewerID bson.ObjectID
 	if err := s.attachHistorySenders(ctx, items); err != nil {
 		return err
 	}
+	if err := s.attachHistoryMediaMeta(ctx, items); err != nil {
+		return err
+	}
 	if convType == model.ConversationTypeGroup {
 		applyGroupNicknamesToSenders(items, conv)
 	} else if convType == model.ConversationTypePrivate {
@@ -1988,7 +2102,70 @@ func (s *Service) enrichHistoryItems(ctx context.Context, viewerID bson.ObjectID
 	if err := s.applyHistorySharedContactFriendFlags(ctx, viewerID, items); err != nil {
 		return err
 	}
+	if err := s.attachHistoryStars(ctx, viewerID, items); err != nil {
+		return err
+	}
 	return s.attachHistoryReplies(ctx, viewerID, items)
+}
+
+func (s *Service) attachHistoryStars(ctx context.Context, viewerID bson.ObjectID, items []HistoryMessageItem) error {
+	if s == nil || s.chat == nil || len(items) == 0 {
+		return nil
+	}
+	ids := make([]bson.ObjectID, 0, len(items))
+	for _, item := range items {
+		oid, err := bson.ObjectIDFromHex(item.MessageID)
+		if err != nil {
+			continue
+		}
+		ids = append(ids, oid)
+	}
+	starred, err := s.chat.ListStarredMessageIDsAmong(ctx, viewerID, ids)
+	if err != nil {
+		return err
+	}
+	if len(starred) == 0 {
+		return nil
+	}
+	for i := range items {
+		if starred[items[i].MessageID] {
+			items[i].Starred = true
+		}
+	}
+	return nil
+}
+
+func (s *Service) attachHistoryMediaMeta(ctx context.Context, items []HistoryMessageItem) error {
+	if s == nil || s.media == nil || len(items) == 0 {
+		return nil
+	}
+	for i := range items {
+		if items[i].Deleted || items[i].MediaID == nil {
+			continue
+		}
+		oid, err := bson.ObjectIDFromHex(*items[i].MediaID)
+		if err != nil {
+			continue
+		}
+		media, err := s.media.FindByID(ctx, oid)
+		if err != nil {
+			return err
+		}
+		if media == nil {
+			continue
+		}
+		if media.OriginalFilename != "" {
+			items[i].Filename = optionalString(media.OriginalFilename)
+		}
+		if media.MIMEType != "" {
+			items[i].MIMEType = optionalString(media.MIMEType)
+		}
+		if media.FileSize > 0 {
+			size := media.FileSize
+			items[i].FileSize = &size
+		}
+	}
+	return nil
 }
 
 func (s *Service) applyContactNicknamesToSenders(ctx context.Context, viewerID bson.ObjectID, items []HistoryMessageItem) error {
@@ -2329,6 +2506,9 @@ func (s *Service) messageResponseWithSender(ctx context.Context, msg *model.Mess
 			resp.Sender.DisplayName = optionalString(nick)
 		}
 	}
+	if err := s.attachMessageMediaMeta(ctx, resp); err != nil {
+		return nil, err
+	}
 	if err := s.attachMessageReplyPreview(ctx, msg.SenderID, resp); err != nil {
 		return nil, err
 	}
@@ -2336,6 +2516,31 @@ func (s *Service) messageResponseWithSender(ctx context.Context, msg *model.Mess
 		return nil, err
 	}
 	return resp, nil
+}
+
+func (s *Service) attachMessageMediaMeta(ctx context.Context, resp *MessageResponse) error {
+	if s == nil || s.media == nil || resp == nil || resp.Deleted || resp.MediaID == nil {
+		return nil
+	}
+	oid, err := bson.ObjectIDFromHex(*resp.MediaID)
+	if err != nil {
+		return nil
+	}
+	media, err := s.media.FindByID(ctx, oid)
+	if err != nil || media == nil {
+		return err
+	}
+	if media.OriginalFilename != "" {
+		resp.Filename = optionalString(media.OriginalFilename)
+	}
+	if media.MIMEType != "" {
+		resp.MIMEType = optionalString(media.MIMEType)
+	}
+	if media.FileSize > 0 {
+		size := media.FileSize
+		resp.FileSize = &size
+	}
+	return nil
 }
 
 // resolveReplyToMessageID validates an optional reply target in the same conversation.

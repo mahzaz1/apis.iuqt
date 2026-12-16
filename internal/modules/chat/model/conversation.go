@@ -10,6 +10,8 @@ import (
 const (
 	ConversationTypePrivate = "private"
 	ConversationTypeGroup   = "group"
+	// ConversationTypeSelf is the user's permanent notes-to-self thread (one per account).
+	ConversationTypeSelf = "self"
 )
 
 // Conversation is a chat thread stored in MongoDB.

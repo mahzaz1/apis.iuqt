@@ -93,6 +93,15 @@ func (s *stubChat) SendAudioMessage(ctx context.Context, in service.SendAudioInp
 	return s.sendAudioResp, nil
 }
 
+func (s *stubChat) SendDocumentMessage(ctx context.Context, in service.SendDocumentInput) (*service.MessageResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sendAudioErr != nil {
+		return nil, s.sendAudioErr
+	}
+	return s.sendAudioResp, nil
+}
+
 func (s *stubChat) MarkMessageDelivered(ctx context.Context, messageID string) (*service.DeliveredReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

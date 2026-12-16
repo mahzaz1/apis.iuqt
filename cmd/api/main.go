@@ -173,20 +173,6 @@ func run() error {
 		InstanceID: cfg.ServerInstanceID,
 		Heartbeat:  cfg.PresenceHeartbeat,
 	})
-	authHTTP.SetSessionReplacedHook(func(userID bson.ObjectID, activeSessionID string) {
-		env, err := appws.NewDataEnvelope(appws.EventSessionReplaced, map[string]any{
-			"reason":     "login_elsewhere",
-			"session_id": activeSessionID,
-		})
-		if err != nil {
-			return
-		}
-		payload, err := appws.EncodeEnvelope(env)
-		if err != nil {
-			return
-		}
-		chatHub.ReplaceUserSessions(userID, payload)
-	})
 	onlineStatus := &appws.OnlineStatus{Hub: chatHub, Presence: presenceTracker}
 	localMediaStore, err := mediastorage.NewLocal(cfg.MediaUploadDir)
 	if err != nil {
@@ -201,6 +187,7 @@ func run() error {
 	usersHTTP := usershandler.New(usersSvc, tokenManager, cfg.MediaMaxUploadBytes)
 
 	chatSvc := chatservice.New(chatRepo, repo, onlineStatus, mediaRepo, friendsRepo)
+	svc.SetSelfConversationBootstrapper(chatSvc)
 	chatHub.SetPresenceObserver(appws.NewPresenceFanout(repo, friendsRepo, chatHub))
 	chatHTTP := chathandler.New(chatSvc, tokenManager, chatHub)
 	social := realtime.NewSocial(func(userID bson.ObjectID, eventType string, data any) {
@@ -234,11 +221,31 @@ func run() error {
 		fmt.Println("LiveKit not configured (set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET); call start will return 502")
 	}
 
-	pushSender, pushNote := notify.NewPushSender(notify.FCMConfig{
-		CredentialsFile: cfg.FCMCredentialsFile,
-		ProjectID:       cfg.FCMProjectID,
+	pushSender, pushNote := notify.NewPushSender(notify.JPushConfig{
+		AppKey:       cfg.JPushAppKey,
+		MasterSecret: cfg.JPushMasterSecret,
 	}, notify.RepoTokenSource{Repo: devicesRepo})
 	fmt.Println(pushNote)
+	chatHTTP.SetPush(pushSender)
+	social.SetPush(pushSender)
+
+	authHTTP.SetSessionReplacedHook(func(userID bson.ObjectID, activeSessionID string) {
+		env, err := appws.NewDataEnvelope(appws.EventSessionReplaced, map[string]any{
+			"reason":     "login_elsewhere",
+			"session_id": activeSessionID,
+		})
+		if err != nil {
+			return
+		}
+		payload, err := appws.EncodeEnvelope(env)
+		if err != nil {
+			return
+		}
+		chatHub.ReplaceUserSessions(userID, payload)
+		notify.Async(pushSender, []bson.ObjectID{userID}, notify.PushPayload{
+			Type: notify.TypeSessionReplaced,
+		})
+	})
 
 	callSvc := liveservice.New(callsRepo, repo, friendsRepo, chatRepo, mediaRoom, liveservice.Options{
 		RingTimeout:     cfg.CallRingTimeout,

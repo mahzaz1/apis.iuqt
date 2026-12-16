@@ -1,2 +1,2 @@
-// Package devices holds FCM device token registration.
+// Package devices holds push device token registration (JPush registration IDs).
 package devices

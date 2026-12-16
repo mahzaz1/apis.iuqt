@@ -38,6 +38,16 @@ type fakeChatStore struct {
 func (f *fakeChatStore) CreatePrivateConversation(ctx context.Context, userA, userB bson.ObjectID) (*model.Conversation, bool, error) {
 	return nil, false, errors.New("not implemented")
 }
+func (f *fakeChatStore) EnsureSelfConversation(ctx context.Context, userID bson.ObjectID) (*model.Conversation, bool, error) {
+	return &model.Conversation{
+		ID:           bson.NewObjectID(),
+		Type:         model.ConversationTypeSelf,
+		Participants: []bson.ObjectID{userID},
+	}, false, nil
+}
+func (f *fakeChatStore) ClearLastMessageAt(ctx context.Context, conversationID bson.ObjectID) error {
+	return nil
+}
 func (f *fakeChatStore) CreateGroupConversation(ctx context.Context, conv *model.Conversation) (*model.Conversation, error) {
 	return nil, errors.New("not implemented")
 }
@@ -227,6 +237,26 @@ func (f *fakeChatStore) ReplacePinnedMessages(ctx context.Context, conversationI
 }
 func (f *fakeChatStore) SweepExpiredPinnedMessages(ctx context.Context, now time.Time) ([]chatrepo.ExpiredPinnedRemoval, error) {
 	return nil, nil
+}
+func (f *fakeChatStore) StarMessage(ctx context.Context, userID, conversationID, messageID bson.ObjectID, starredAt time.Time) (*model.StarredMessage, error) {
+	return &model.StarredMessage{
+		UserID: userID, ConversationID: conversationID, MessageID: messageID, StarredAt: starredAt,
+	}, nil
+}
+func (f *fakeChatStore) UnstarMessage(ctx context.Context, userID, messageID bson.ObjectID) (bool, error) {
+	return true, nil
+}
+func (f *fakeChatStore) ListStarredMessageIDsAmong(ctx context.Context, userID bson.ObjectID, messageIDs []bson.ObjectID) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+func (f *fakeChatStore) ListStarredMessages(ctx context.Context, userID bson.ObjectID, conversationID *bson.ObjectID, limit, offset int64) ([]model.StarredMessage, int64, error) {
+	return nil, 0, nil
+}
+func (f *fakeChatStore) DeleteStarsForUserMessages(ctx context.Context, userID bson.ObjectID, messageIDs []bson.ObjectID) error {
+	return nil
+}
+func (f *fakeChatStore) DeleteStarsForUserConversation(ctx context.Context, userID, conversationID bson.ObjectID) error {
+	return nil
 }
 
 func TestSendImageMessageSuccess(t *testing.T) {

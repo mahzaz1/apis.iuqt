@@ -21,6 +21,7 @@ const (
 	messagesCollection               = "messages"
 	messageReceiptsCollection        = "message_receipts"
 	conversationUserStatesCollection = "conversation_user_states"
+	starredMessagesCollection        = "starred_messages"
 )
 
 var (
@@ -45,6 +46,7 @@ type Repository struct {
 	messages               *mongo.Collection
 	messageReceipts        *mongo.Collection
 	conversationUserStates *mongo.Collection
+	starredMessages        *mongo.Collection
 	friends                FriendshipChecker
 }
 
@@ -56,6 +58,7 @@ func New(db *mongo.Database, friends FriendshipChecker) *Repository {
 		messages:               db.Collection(messagesCollection),
 		messageReceipts:        db.Collection(messageReceiptsCollection),
 		conversationUserStates: db.Collection(conversationUserStatesCollection),
+		starredMessages:        db.Collection(starredMessagesCollection),
 		friends:                friends,
 	}
 }
@@ -74,6 +77,20 @@ func (r *Repository) EnsureIndexes(ctx context.Context) error {
 	})
 	if err != nil {
 		return fmt.Errorf("ensure conversations private pair unique index: %w", err)
+	}
+
+	_, err = r.conversations.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "type", Value: 1},
+			{Key: "participants", Value: 1},
+		},
+		Options: options.Index().
+			SetUnique(true).
+			SetName("uniq_self_conversation_owner").
+			SetPartialFilterExpression(bson.M{"type": model.ConversationTypeSelf}),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure conversations self unique index: %w", err)
 	}
 
 	_, err = r.conversations.Indexes().CreateOne(ctx, mongo.IndexModel{
@@ -274,6 +291,43 @@ func (r *Repository) EnsureIndexes(ctx context.Context) error {
 		return fmt.Errorf("ensure conversation user pinned index: %w", err)
 	}
 
+	_, err = r.starredMessages.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "user_id", Value: 1},
+			{Key: "message_id", Value: 1},
+		},
+		Options: options.Index().
+			SetUnique(true).
+			SetName("uniq_starred_user_message"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure starred messages unique index: %w", err)
+	}
+
+	_, err = r.starredMessages.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "user_id", Value: 1},
+			{Key: "starred_at", Value: -1},
+			{Key: "_id", Value: -1},
+		},
+		Options: options.Index().SetName("idx_starred_user_starred_at"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure starred messages list index: %w", err)
+	}
+
+	_, err = r.starredMessages.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "user_id", Value: 1},
+			{Key: "conversation_id", Value: 1},
+			{Key: "starred_at", Value: -1},
+		},
+		Options: options.Index().SetName("idx_starred_user_conversation"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure starred messages conversation index: %w", err)
+	}
+
 	return nil
 }
 
@@ -395,6 +449,74 @@ func (r *Repository) CreatePrivateConversation(ctx context.Context, userA, userB
 	return conv, true, nil
 }
 
+// FindSelfConversation returns the user's notes-to-self conversation, if any.
+func (r *Repository) FindSelfConversation(ctx context.Context, userID bson.ObjectID) (*model.Conversation, error) {
+	var conv model.Conversation
+	err := r.conversations.FindOne(ctx, bson.M{
+		"type":         model.ConversationTypeSelf,
+		"participants": userID,
+	}).Decode(&conv)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find self conversation: %w", err)
+	}
+	return &conv, nil
+}
+
+// EnsureSelfConversation finds or creates the permanent self/notes conversation for userID.
+// Exactly one self conversation exists per user (enforced by uniq_self_conversation_owner).
+func (r *Repository) EnsureSelfConversation(ctx context.Context, userID bson.ObjectID) (*model.Conversation, bool, error) {
+	if existing, err := r.FindSelfConversation(ctx, userID); err != nil {
+		return nil, false, err
+	} else if existing != nil {
+		return existing, false, nil
+	}
+
+	now := time.Now().UTC()
+	conv := &model.Conversation{
+		Type:         model.ConversationTypeSelf,
+		Participants: []bson.ObjectID{userID},
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	result, err := r.conversations.InsertOne(ctx, conv)
+	if err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			existing, findErr := r.FindSelfConversation(ctx, userID)
+			if findErr != nil {
+				return nil, false, findErr
+			}
+			if existing == nil {
+				return nil, false, fmt.Errorf("self conversation missing after duplicate key")
+			}
+			return existing, false, nil
+		}
+		return nil, false, fmt.Errorf("insert self conversation: %w", err)
+	}
+	if oid, ok := result.InsertedID.(bson.ObjectID); ok {
+		conv.ID = oid
+	}
+	return conv, true, nil
+}
+
+// ClearLastMessageAt unsets last_message_at after a self-chat clear so inbox sort resets.
+func (r *Repository) ClearLastMessageAt(ctx context.Context, conversationID bson.ObjectID) error {
+	now := time.Now().UTC()
+	result, err := r.conversations.UpdateOne(ctx, bson.M{"_id": conversationID}, bson.M{
+		"$unset": bson.M{"last_message_at": ""},
+		"$set":   bson.M{"updated_at": now},
+	})
+	if err != nil {
+		return fmt.Errorf("clear last_message_at: %w", err)
+	}
+	if result.MatchedCount == 0 {
+		return ErrConversationNotFound
+	}
+	return nil
+}
+
 // AreFriends reports whether the two users are currently friends and not blocked either way.
 func (r *Repository) AreFriends(ctx context.Context, userA, userB bson.ObjectID) (bool, error) {
 	blocked, err := r.friends.IsBlockedEitherWay(ctx, userA, userB)
@@ -466,6 +588,10 @@ func (r *Repository) ListConversationsByUser(ctx context.Context, userID bson.Ob
 						"participants": userID,
 					},
 					{
+						"type":         model.ConversationTypeSelf,
+						"participants": userID,
+					},
+					{
 						"type":         model.ConversationTypeGroup,
 						"participants": userID,
 					},
@@ -480,6 +606,7 @@ func (r *Repository) ListConversationsByUser(ctx context.Context, userID bson.Ob
 				},
 			},
 			// Delete-chat-for-me: omit conversations the viewer hid until a new message un-hides them.
+			// Self chats are never hidden (clearing messages keeps the thread listed).
 			{"hidden_for": bson.M{"$nin": []bson.ObjectID{userID}}},
 		},
 	}

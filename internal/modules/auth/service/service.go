@@ -44,14 +44,20 @@ type EmailLimits struct {
 	LogCodes       bool
 }
 
+// SelfConversationBootstrapper creates the permanent notes-to-self chat after signup.
+type SelfConversationBootstrapper interface {
+	EnsureSelfConversation(ctx context.Context, userID bson.ObjectID) error
+}
+
 // Service holds authentication business logic.
 type Service struct {
-	repo    *repository.Repository
-	otp     otp.Provider
-	tokens  *token.Manager
-	regions *regions.Mapper
-	mailer  mail.Sender
-	email   EmailLimits
+	repo     *repository.Repository
+	otp      otp.Provider
+	tokens   *token.Manager
+	regions  *regions.Mapper
+	mailer   mail.Sender
+	email    EmailLimits
+	selfChat SelfConversationBootstrapper
 }
 
 // New creates an auth service.
@@ -64,6 +70,14 @@ func New(repo *repository.Repository, otpProvider otp.Provider, tokens *token.Ma
 		mailer:  mailer,
 		email:   emailLimits,
 	}
+}
+
+// SetSelfConversationBootstrapper wires notes-to-self creation after registration.
+func (s *Service) SetSelfConversationBootstrapper(b SelfConversationBootstrapper) {
+	if s == nil {
+		return
+	}
+	s.selfChat = b
 }
 
 // StartRegistrationInput is the phone identity used to begin registration.
@@ -192,6 +206,12 @@ func (s *Service) CompleteRegistration(ctx context.Context, in CompleteRegistrat
 			return nil, ErrPhoneAlreadyRegistered
 		}
 		return nil, err
+	}
+
+	if s.selfChat != nil {
+		if err := s.selfChat.EnsureSelfConversation(ctx, user.ID); err != nil {
+			return nil, fmt.Errorf("ensure self conversation: %w", err)
+		}
 	}
 
 	return user, nil

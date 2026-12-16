@@ -74,9 +74,9 @@ type Config struct {
 	// CallDisconnectGrace is how long to wait after LiveKit leave before ending 1:1.
 	CallDisconnectGrace time.Duration
 
-	// FCMEnabled is true when Firebase credentials path/JSON is configured.
-	FCMCredentialsFile string
-	FCMProjectID       string
+	// JPush (Jiguang) server push — AppKey + Master Secret from the console.
+	JPushAppKey       string
+	JPushMasterSecret string
 }
 
 // Load reads configuration from the environment.
@@ -192,8 +192,8 @@ func Load() (*Config, error) {
 		CallRingTimeout:     callRingTimeout,
 		CallDisconnectGrace: callDisconnectGrace,
 
-		FCMCredentialsFile: strings.TrimSpace(os.Getenv("FCM_CREDENTIALS_FILE")),
-		FCMProjectID:       strings.TrimSpace(os.Getenv("FCM_PROJECT_ID")),
+		JPushAppKey:       strings.TrimSpace(os.Getenv("JPUSH_APP_KEY")),
+		JPushMasterSecret: strings.TrimSpace(os.Getenv("JPUSH_MASTER_SECRET")),
 	}
 
 	if cfg.Region == "" {

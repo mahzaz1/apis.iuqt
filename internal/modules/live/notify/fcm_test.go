@@ -133,26 +133,19 @@ func TestFirebasePushSendEachErrorDoesNotFail(t *testing.T) {
 }
 
 func TestNewPushSenderFallsBackWithoutCredentials(t *testing.T) {
-	sender, note := NewPushSender(FCMConfig{}, &memTokens{})
+	sender, note := NewPushSender(JPushConfig{}, &memTokens{})
 	if _, ok := sender.(LoggingPush); !ok {
 		t.Fatalf("expected LoggingPush, got %T (%s)", sender, note)
 	}
 }
 
-func TestNewPushSenderUsesFirebaseWhenConfigured(t *testing.T) {
-	// A present but invalid JSON file still counts as "configured"; init fails
-	// and NewPushSender must fall back to LoggingPush without panicking.
-	dir := t.TempDir()
-	path := filepath.Join(dir, "sa.json")
-	if err := os.WriteFile(path, []byte(`{"type":"service_account"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sender, note := NewPushSender(FCMConfig{CredentialsFile: path, ProjectID: "demo-project"}, &memTokens{})
-	if _, ok := sender.(LoggingPush); !ok {
-		// Init may succeed only with a full SA; either LoggingPush or FirebasePush is fine.
-		if _, ok := sender.(*FirebasePush); !ok {
-			t.Fatalf("unexpected sender %T note=%s", sender, note)
-		}
+func TestNewPushSenderUsesJPushWhenConfigured(t *testing.T) {
+	sender, note := NewPushSender(JPushConfig{
+		AppKey:       "demo-app-key",
+		MasterSecret: "demo-master-secret",
+	}, &memTokens{})
+	if _, ok := sender.(*JPushPush); !ok {
+		t.Fatalf("expected *JPushPush, got %T note=%s", sender, note)
 	}
 }
 

@@ -99,6 +99,7 @@ type UploadResult struct {
 	Category string `json:"category"`
 	MIMEType string `json:"mime_type"`
 	FileSize int64  `json:"file_size"`
+	Filename string `json:"filename,omitempty"`
 	URL      string `json:"url"`
 }
 
@@ -138,7 +139,7 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (*UploadResult, er
 		return nil, fmt.Errorf("%w: empty file", ErrInvalidInput)
 	}
 
-	detected, err := detect.Detect(header)
+	detected, err := detect.Detect(header, originalName)
 	if err != nil {
 		if errors.Is(err, detect.ErrUnsupportedType) {
 			return nil, fmt.Errorf("%w: %v", ErrUnsupportedType, err)
@@ -191,6 +192,7 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (*UploadResult, er
 		Category: media.Category,
 		MIMEType: media.MIMEType,
 		FileSize: media.FileSize,
+		Filename: media.OriginalFilename,
 		URL:      url,
 	}, nil
 }
@@ -260,7 +262,7 @@ func (s *Service) OpenForUser(ctx context.Context, userID bson.ObjectID, mediaID
 		FileSize: media.FileSize,
 		Category: media.Category,
 		MediaID:  media.ID.Hex(),
-		Filename: media.StoredFilename,
+		Filename: openFilename(media),
 	}, nil
 }
 
@@ -299,7 +301,7 @@ func (s *Service) OpenPublicProfile(ctx context.Context, mediaID string) (*OpenR
 		FileSize: media.FileSize,
 		Category: media.Category,
 		MediaID:  media.ID.Hex(),
-		Filename: media.StoredFilename,
+		Filename: openFilename(media),
 	}, nil
 }
 
@@ -312,6 +314,19 @@ func parseObjectID(raw, field string) (bson.ObjectID, error) {
 		return bson.ObjectID{}, fmt.Errorf("%w: %s must be a valid ObjectID", ErrInvalidInput, field)
 	}
 	return oid, nil
+}
+
+func openFilename(media *model.Media) string {
+	if media == nil {
+		return "download"
+	}
+	if name := strings.TrimSpace(media.OriginalFilename); name != "" {
+		return name
+	}
+	if name := strings.TrimSpace(media.StoredFilename); name != "" {
+		return name
+	}
+	return "download"
 }
 
 func sanitizeOriginalFilename(name string) string {

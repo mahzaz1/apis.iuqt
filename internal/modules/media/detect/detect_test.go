@@ -29,7 +29,7 @@ func TestDetectImages(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := Detect(tc.header)
+			got, err := Detect(tc.header, "")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -60,7 +60,7 @@ func TestDetectAudio(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := Detect(tc.header)
+			got, err := Detect(tc.header, "")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -93,7 +93,7 @@ func TestDetectVideo(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := Detect(tc.header)
+			got, err := Detect(tc.header, "")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -115,7 +115,7 @@ func TestDetectRejectsUnknownAndMisleading(t *testing.T) {
 	}
 
 	for i, header := range cases {
-		_, err := Detect(header)
+		_, err := Detect(header, "")
 		if !errors.Is(err, ErrUnsupportedType) {
 			t.Fatalf("case %d: expected ErrUnsupportedType, got %v", i, err)
 		}
@@ -124,12 +124,54 @@ func TestDetectRejectsUnknownAndMisleading(t *testing.T) {
 
 func TestDetectPDFDocument(t *testing.T) {
 	t.Parallel()
-	got, err := Detect([]byte("%PDF-1.7\n%âãÏÓ"))
+	got, err := Detect([]byte("%PDF-1.7\n%âãÏÓ"), "report.pdf")
 	if err != nil {
 		t.Fatalf("Detect PDF: %v", err)
 	}
 	if got.Category != model.CategoryDocument || got.MIMEType != "application/pdf" || got.Ext != ".pdf" {
 		t.Fatalf("got=%+v", got)
+	}
+}
+
+func TestDetectDocumentsByMagicAndExt(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		header []byte
+		file   string
+		mime   string
+		ext    string
+	}{
+		{"txt", []byte("# hello notes"), "readme.md", "text/markdown", ".md"},
+		{"csv", []byte("a,b,c\n1,2,3\n"), "data.csv", "text/csv", ".csv"},
+		{"docx", []byte("PK\x03\x04............"), "cv.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"},
+		{"xlsx", []byte("PK\x03\x04............"), "sheet.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"},
+		{"pptx", []byte("PK\x03\x04............"), "deck.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx"},
+		{"doc", []byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}, "old.doc", "application/msword", ".doc"},
+		{"xls", []byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}, "old.xls", "application/vnd.ms-excel", ".xls"},
+		{"ppt", []byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}, "old.ppt", "application/vnd.ms-powerpoint", ".ppt"},
+		{"rtf", []byte(`{\rtf1\ansi hello}`), "note.rtf", "application/rtf", ".rtf"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := Detect(tc.header, tc.file)
+			if err != nil {
+				t.Fatalf("Detect: %v", err)
+			}
+			if got.Category != model.CategoryDocument || got.MIMEType != tc.mime || got.Ext != tc.ext {
+				t.Fatalf("got=%+v want mime=%s ext=%s", got, tc.mime, tc.ext)
+			}
+		})
+	}
+}
+
+func TestDetectRejectsZipWithoutDocumentExt(t *testing.T) {
+	t.Parallel()
+	_, err := Detect([]byte("PK\x03\x04............"), "archive.zip")
+	if !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("expected ErrUnsupportedType, got %v", err)
 	}
 }
 
@@ -146,7 +188,7 @@ func TestDetectMP4AudioViaHandler(t *testing.T) {
 		's', 'o', 'u', 'n',
 	}...)
 
-	got, err := Detect(header)
+	got, err := Detect(header, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

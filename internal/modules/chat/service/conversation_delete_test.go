@@ -119,3 +119,34 @@ func TestDeleteConversationForMeForbiddenForNonParticipant(t *testing.T) {
 		t.Fatalf("expected ErrForbidden, got %v", err)
 	}
 }
+
+func TestDeleteSelfConversationClearsMessagesButDoesNotHide(t *testing.T) {
+	t.Parallel()
+
+	userID := bson.NewObjectID()
+	conversationID := bson.NewObjectID()
+	store := &conversationDeleteStore{
+		fakeChatStore: fakeChatStore{
+			conv: &model.Conversation{
+				ID:           conversationID,
+				Type:         model.ConversationTypeSelf,
+				Participants: []bson.ObjectID{userID},
+			},
+		},
+	}
+	svc := newServiceWithDeps(store, nil)
+
+	result, err := svc.DeleteConversationForMe(t.Context(), userID, conversationID.Hex())
+	if err != nil {
+		t.Fatalf("DeleteConversationForMe: %v", err)
+	}
+	if result.ConversationID != conversationID.Hex() {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if _, ok := store.allDeleted[conversationID.Hex()][userID.Hex()]; !ok {
+		t.Fatal("expected all messages marked deleted for owner")
+	}
+	if len(store.hidden[conversationID.Hex()]) > 0 {
+		t.Fatal("self conversation must not be hidden from inbox")
+	}
+}

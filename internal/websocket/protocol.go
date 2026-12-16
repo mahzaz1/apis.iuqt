@@ -9,9 +9,10 @@ import (
 const (
 	EventConnectionReady  = "connection.ready"
 	EventMessageSend      = "message.send"
-	EventMessageSendImage = "message.send_image"
-	EventMessageSendVideo = "message.send_video"
-	EventMessageSendAudio = "message.send_audio"
+	EventMessageSendImage    = "message.send_image"
+	EventMessageSendVideo    = "message.send_video"
+	EventMessageSendAudio    = "message.send_audio"
+	EventMessageSendDocument = "message.send_document"
 	EventMessageSent      = "message.sent"
 	EventMessageNew       = "message.new"
 	EventMessageDelivered = "message.delivered"
@@ -49,6 +50,11 @@ const (
 	// EventMessagePinned / EventMessageUnpinned are conversation-wide (all participants).
 	EventMessagePinned   = "message.pinned"
 	EventMessageUnpinned = "message.unpinned"
+
+	// EventMessageStarred / EventMessageUnstarred are private to the starring user
+	// (multi-device sync only — peers never receive these).
+	EventMessageStarred   = "message.starred"
+	EventMessageUnstarred = "message.unstarred"
 
 	EventCallIncoming                = "call.incoming"
 	EventCallRinging                 = "call.ringing"
@@ -133,6 +139,13 @@ type MessageSendAudioData struct {
 	ConversationID   string `json:"conversation_id"`
 	MediaID          string `json:"media_id"`
 	DurationSeconds  *int   `json:"duration_seconds,omitempty"`
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
+}
+
+// MessageSendDocumentData is the client payload for message.send_document.
+type MessageSendDocumentData struct {
+	ConversationID   string `json:"conversation_id"`
+	MediaID          string `json:"media_id"`
 	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
 
@@ -228,6 +241,24 @@ func DecodeMessageSendAudioData(raw json.RawMessage) (*MessageSendAudioData, err
 	var data MessageSendAudioData
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return nil, fmt.Errorf("invalid message.send_audio data")
+	}
+	if data.ConversationID == "" {
+		return nil, fmt.Errorf("conversation_id is required")
+	}
+	if data.MediaID == "" {
+		return nil, fmt.Errorf("media_id is required")
+	}
+	return &data, nil
+}
+
+// DecodeMessageSendDocumentData parses message.send_document data.
+func DecodeMessageSendDocumentData(raw json.RawMessage) (*MessageSendDocumentData, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("event data is required")
+	}
+	var data MessageSendDocumentData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, fmt.Errorf("invalid message.send_document data")
 	}
 	if data.ConversationID == "" {
 		return nil, fmt.Errorf("conversation_id is required")

@@ -67,8 +67,8 @@ func (s RepoTokenSource) DeleteByToken(ctx context.Context, token string) error 
 	return s.Repo.DeleteByToken(ctx, token)
 }
 
-// LoggingPush logs push intents when Firebase is not configured. Used so call
-// flows exercise the notifier path without inventing Firebase credentials.
+// LoggingPush logs push intents when JPush is not configured. Used so call
+// flows exercise the notifier path without inventing credentials.
 type LoggingPush struct {
 	Tokens DeviceTokenSource
 }
@@ -84,27 +84,25 @@ func (p LoggingPush) SendToUsers(ctx context.Context, userIDs []bson.ObjectID, p
 		n = len(tokens)
 	}
 	raw, _ := json.Marshal(payload)
-	log.Printf("fcm push skipped (credentials not configured): users=%d tokens=%d payload=%s", len(userIDs), n, string(raw))
+	log.Printf("jpush skipped (credentials not configured): users=%d tokens=%d payload=%s", len(userIDs), n, string(raw))
 	return nil
 }
 
-// NewPushSender returns a PushSender. Without credentials, returns LoggingPush
-// (or NoopPush when tokens is nil). When credentials are present, initializes
-// the Firebase Admin SDK; on init failure falls back to LoggingPush.
-func NewPushSender(cfg FCMConfig, tokens DeviceTokenSource) (PushSender, string) {
+// NewPushSender returns a JPush PushSender. Without credentials, returns LoggingPush
+// (or NoopPush when tokens is nil).
+func NewPushSender(cfg JPushConfig, tokens DeviceTokenSource) (PushSender, string) {
 	if !cfg.Configured() {
 		if tokens == nil {
-			return NoopPush{}, "FCM not configured (set FCM_CREDENTIALS_FILE + FCM_PROJECT_ID); using NoopPush"
+			return NoopPush{}, "JPush not configured (set JPUSH_APP_KEY + JPUSH_MASTER_SECRET); using NoopPush"
 		}
-		return LoggingPush{Tokens: tokens}, "FCM credentials missing; using LoggingPush (no real delivery)"
+		return LoggingPush{Tokens: tokens}, "JPush credentials missing; using LoggingPush (no real delivery)"
 	}
-	sender, err := NewFirebasePush(context.Background(), cfg, tokens)
+	sender, err := NewJPushPush(cfg, tokens)
 	if err != nil {
-		fallback := LoggingPush{Tokens: tokens}
 		if tokens == nil {
-			return NoopPush{}, fmt.Sprintf("FCM init failed (%v); using NoopPush", err)
+			return NoopPush{}, fmt.Sprintf("JPush init failed (%v); using NoopPush", err)
 		}
-		return fallback, fmt.Sprintf("FCM init failed (%v); using LoggingPush", err)
+		return LoggingPush{Tokens: tokens}, fmt.Sprintf("JPush init failed (%v); using LoggingPush", err)
 	}
-	return sender, fmt.Sprintf("FCM Admin SDK configured (project=%s)", cfg.ProjectID)
+	return sender, fmt.Sprintf("JPush configured (app_key=%s)", strings.TrimSpace(cfg.AppKey))
 }

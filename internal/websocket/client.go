@@ -29,6 +29,7 @@ type ChatService interface {
 	SendImageMessage(ctx context.Context, in service.SendImageInput) (*service.MessageResponse, error)
 	SendVideoMessage(ctx context.Context, in service.SendVideoInput) (*service.MessageResponse, error)
 	SendAudioMessage(ctx context.Context, in service.SendAudioInput) (*service.MessageResponse, error)
+	SendDocumentMessage(ctx context.Context, in service.SendDocumentInput) (*service.MessageResponse, error)
 	MarkMessageDelivered(ctx context.Context, messageID string) (*service.DeliveredReceipt, error)
 	MarkGroupMessageDelivered(ctx context.Context, messageID string, userID bson.ObjectID) (*service.DeliveredReceipt, error)
 	MarkMessagesRead(ctx context.Context, in service.MarkReadInput) (*service.ReadReceipt, error)
@@ -253,6 +254,8 @@ func (c *Client) handleIncoming(payload []byte) {
 		c.handleMessageSendVideo(env.Data)
 	case EventMessageSendAudio:
 		c.handleMessageSendAudio(env.Data)
+	case EventMessageSendDocument:
+		c.handleMessageSendDocument(env.Data)
 	case EventMessageRead:
 		c.handleMessageRead(env.Data)
 	default:
@@ -348,6 +351,28 @@ func (c *Client) handleMessageSendAudio(raw []byte) {
 	c.dispatchSavedMessage(msg)
 }
 
+func (c *Client) handleMessageSendDocument(raw []byte) {
+	data, err := DecodeMessageSendDocumentData(raw)
+	if err != nil {
+		c.sendError("invalid_payload", err.Error())
+		return
+	}
+
+	msg, err := c.chat.SendDocumentMessage(context.Background(), service.SendDocumentInput{
+		SenderID:         c.UserID,
+		ConversationID:   data.ConversationID,
+		MediaID:          data.MediaID,
+		Type:             "document",
+		ReplyToMessageID: data.ReplyToMessageID,
+	})
+	if err != nil {
+		c.sendError(mapServiceErrorCode(err), err.Error())
+		return
+	}
+
+	c.dispatchSavedMessage(msg)
+}
+
 func (c *Client) dispatchSavedMessage(msg *service.MessageResponse) {
 	if msg == nil {
 		return
@@ -388,9 +413,10 @@ func (c *Client) dispatchPrivateMessageNew(msg *service.MessageResponse) {
 		return
 	}
 
-	// Offline receivers get zero deliveries; history sync will catch these up.
+	// Offline receivers get zero deliveries; push + history sync cover them.
 	deliveredCount := c.hub.SendMessageNewToUser(receiverID, msg.ID, payload)
 	if deliveredCount == 0 {
+		c.pushNewMessage(receiverID, msg)
 		return
 	}
 
@@ -425,6 +451,7 @@ func (c *Client) dispatchGroupMessageNew(msg *service.MessageResponse) {
 		}
 		deliveredCount := c.hub.SendMessageNewToUser(recipientID, msg.ID, payload)
 		if deliveredCount == 0 {
+			c.pushNewMessage(recipientID, msg)
 			continue
 		}
 		receipt, err := c.chat.MarkGroupMessageDelivered(context.Background(), msg.ID, recipientID)
@@ -433,6 +460,13 @@ func (c *Client) dispatchGroupMessageNew(msg *service.MessageResponse) {
 		}
 		c.emitDelivered(receipt)
 	}
+}
+
+func (c *Client) pushNewMessage(recipientID bson.ObjectID, msg *service.MessageResponse) {
+	if c == nil || c.hub == nil || c.hub.messagePush == nil || msg == nil || recipientID.IsZero() {
+		return
+	}
+	c.hub.messagePush.PushNewMessage(recipientID, msg)
 }
 
 func (c *Client) emitDelivered(receipt *service.DeliveredReceipt) {

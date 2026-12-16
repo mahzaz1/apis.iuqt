@@ -127,32 +127,6 @@ func (p *FirebasePush) SendToUsers(ctx context.Context, userIDs []bson.ObjectID,
 	return nil
 }
 
-func payloadToData(p PushPayload) map[string]string {
-	data := map[string]string{"type": p.Type}
-	if p.CallID != "" {
-		data["call_id"] = p.CallID
-	}
-	if p.MediaMode != "" {
-		data["media_mode"] = p.MediaMode
-	}
-	if p.CallType != "" {
-		data["call_type"] = p.CallType
-	}
-	if p.CallerID != "" {
-		data["caller_id"] = p.CallerID
-	}
-	if p.CallerName != "" {
-		data["caller_name"] = p.CallerName
-	}
-	if p.ConversationID != "" {
-		data["conversation_id"] = p.ConversationID
-	}
-	if p.RingingExpiresAt != "" {
-		data["ringing_expires_at"] = p.RingingExpiresAt
-	}
-	return data
-}
-
 func shouldDropToken(err error) bool {
 	return messaging.IsUnregistered(err) ||
 		messaging.IsInvalidArgument(err) ||

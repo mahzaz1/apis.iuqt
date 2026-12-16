@@ -160,14 +160,34 @@ func TestUploadImageVideoAudio(t *testing.T) {
 	}
 }
 
+func TestUploadAcceptsTextDocument(t *testing.T) {
+	t.Parallel()
+
+	svc := New(newMemRepo(), newMemStorage(), Config{MaxUploadBytes: 1024})
+	result, err := svc.Upload(t.Context(), UploadInput{
+		OwnerID:          bson.NewObjectID(),
+		OriginalFilename: "notes.txt",
+		Reader:           strings.NewReader("hello world"),
+	})
+	if err != nil {
+		t.Fatalf("Upload notes.txt: %v", err)
+	}
+	if result.Category != model.CategoryDocument || result.MIMEType != "text/plain" {
+		t.Fatalf("got %+v", result)
+	}
+	if result.Filename != "notes.txt" {
+		t.Fatalf("filename=%q", result.Filename)
+	}
+}
+
 func TestUploadRejectsUnsupportedType(t *testing.T) {
 	t.Parallel()
 
 	svc := New(newMemRepo(), newMemStorage(), Config{MaxUploadBytes: 1024})
 	_, err := svc.Upload(t.Context(), UploadInput{
 		OwnerID:          bson.NewObjectID(),
-		OriginalFilename: "notes.txt",
-		Reader:           strings.NewReader("hello world"),
+		OriginalFilename: "malware.exe",
+		Reader:           strings.NewReader("MZ fake executable"),
 	})
 	if !errors.Is(err, ErrUnsupportedType) {
 		t.Fatalf("expected ErrUnsupportedType, got %v", err)

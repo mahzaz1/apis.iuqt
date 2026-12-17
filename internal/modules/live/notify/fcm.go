@@ -93,21 +93,45 @@ func (p LoggingPush) SendToUsers(ctx context.Context, userIDs []bson.ObjectID, p
 	return nil
 }
 
-// NewPushSender returns a JPush PushSender. Without credentials, returns LoggingPush
-// (or NoopPush when tokens is nil). The querier is non-nil only for a real JPush client.
-func NewPushSender(cfg JPushConfig, tokens DeviceTokenSource) (PushSender, DeliveryStatusQuerier, string) {
+// NewPushSender returns a JPush PushSender.
+// When cfg.Required is true and credentials are missing/invalid, returns an error
+// instead of silently logging (B1). Non-required environments may use LoggingPush/NoopPush.
+func NewPushSender(cfg JPushConfig, tokens DeviceTokenSource) (PushSender, DeliveryStatusQuerier, string, error) {
+	callbackNote := "callback=off"
+	if strings.TrimSpace(cfg.CallbackURL) != "" {
+		callbackNote = "callback=on"
+	}
+	apnsMode := "sandbox"
+	if cfg.APNsProduction {
+		apnsMode = "production"
+	}
 	if !cfg.Configured() {
-		if tokens == nil {
-			return NoopPush{}, nil, "JPush not configured (set JPUSH_APP_KEY + JPUSH_MASTER_SECRET); using NoopPush"
+		note := fmt.Sprintf(
+			"JPush disabled (app_key=%s apns=%s %s); set JPUSH_APP_KEY + JPUSH_MASTER_SECRET",
+			cfg.MaskedAppKey(), apnsMode, callbackNote,
+		)
+		if cfg.Required {
+			return nil, nil, note, fmt.Errorf("JPush required but credentials missing")
 		}
-		return LoggingPush{Tokens: tokens}, nil, "JPush credentials missing; using LoggingPush (no real delivery)"
+		if tokens == nil {
+			return NoopPush{}, nil, note + "; using NoopPush", nil
+		}
+		return LoggingPush{Tokens: tokens}, nil, note + "; using LoggingPush (no real delivery)", nil
 	}
 	sender, err := NewJPushPush(cfg, tokens)
 	if err != nil {
-		if tokens == nil {
-			return NoopPush{}, nil, fmt.Sprintf("JPush init failed (%v); using NoopPush", err)
+		note := fmt.Sprintf("JPush init failed (%v) app_key=%s", err, cfg.MaskedAppKey())
+		if cfg.Required {
+			return nil, nil, note, err
 		}
-		return LoggingPush{Tokens: tokens}, nil, fmt.Sprintf("JPush init failed (%v); using LoggingPush", err)
+		if tokens == nil {
+			return NoopPush{}, nil, note + "; using NoopPush", nil
+		}
+		return LoggingPush{Tokens: tokens}, nil, note + "; using LoggingPush", nil
 	}
-	return sender, sender, fmt.Sprintf("JPush configured (app_key=%s)", strings.TrimSpace(cfg.AppKey))
+	note := fmt.Sprintf(
+		"JPush ready provider=jpush app_key=%s apns=%s %s poller=on",
+		cfg.MaskedAppKey(), apnsMode, callbackNote,
+	)
+	return sender, sender, note, nil
 }

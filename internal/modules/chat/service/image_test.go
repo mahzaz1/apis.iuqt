@@ -138,6 +138,10 @@ func (f *fakeChatStore) MarkGroupReceiptDelivered(ctx context.Context, messageID
 func (f *fakeChatStore) FindMessagesByIDs(ctx context.Context, ids []bson.ObjectID) ([]model.Message, error) {
 	return nil, errors.New("not implemented")
 }
+func (f *fakeChatStore) AggregateOutgoingGroupStatuses(ctx context.Context, messageIDs []bson.ObjectID) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
 func (f *fakeChatStore) FindReceiptsByMessageIDsForUser(ctx context.Context, userID bson.ObjectID, messageIDs []bson.ObjectID) (map[string]model.MessageReceipt, error) {
 	return nil, errors.New("not implemented")
 }

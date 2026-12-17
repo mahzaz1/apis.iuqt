@@ -1600,6 +1600,7 @@ func (r *Repository) MarkMessagesRead(
 	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
 	for _, id := range messageIDs {
 		var updated model.Message
+		// Pipeline keeps delivered_at when jumping sent→read (B5).
 		err := r.messages.FindOneAndUpdate(ctx, bson.M{
 			"_id":             id,
 			"conversation_id": conversationID,
@@ -1607,12 +1608,15 @@ func (r *Repository) MarkMessagesRead(
 			"status": bson.M{
 				"$in": []string{model.MessageStatusSent, model.MessageStatusDelivered},
 			},
-		}, bson.M{
-			"$set": bson.M{
+		}, bson.A{
+			bson.M{"$set": bson.M{
 				"status":     model.MessageStatusRead,
 				"read_at":    readAt,
 				"updated_at": readAt,
-			},
+				"delivered_at": bson.M{
+					"$ifNull": bson.A{"$delivered_at", readAt},
+				},
+			}},
 		}, opts).Decode(&updated)
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			continue
@@ -1949,12 +1953,15 @@ func (r *Repository) MarkGroupReceiptsRead(
 			"status": bson.M{
 				"$in": []string{model.MessageStatusSent, model.MessageStatusDelivered},
 			},
-		}, bson.M{
-			"$set": bson.M{
+		}, bson.A{
+			bson.M{"$set": bson.M{
 				"status":     model.MessageStatusRead,
 				"read_at":    readAt,
 				"updated_at": readAt,
-			},
+				"delivered_at": bson.M{
+					"$ifNull": bson.A{"$delivered_at", readAt},
+				},
+			}},
 		}, opts).Decode(&updated)
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			continue
@@ -1965,6 +1972,71 @@ func (r *Repository) MarkGroupReceiptsRead(
 		updatedIDs = append(updatedIDs, updated.MessageID)
 	}
 	return updatedIDs, nil
+}
+
+// AggregateOutgoingGroupStatuses returns per-message aggregate status for the sender (B6).
+// all read → read; else all delivered-or-read → delivered; else sent.
+func (r *Repository) AggregateOutgoingGroupStatuses(
+	ctx context.Context,
+	messageIDs []bson.ObjectID,
+) (map[string]string, error) {
+	out := make(map[string]string, len(messageIDs))
+	if len(messageIDs) == 0 {
+		return out, nil
+	}
+	cursor, err := r.messageReceipts.Find(ctx, bson.M{
+		"message_id": bson.M{"$in": messageIDs},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("find group receipts for aggregate: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	type agg struct {
+		total     int
+		delivered int
+		read      int
+	}
+	byMsg := map[string]*agg{}
+	for cursor.Next(ctx) {
+		var receipt model.MessageReceipt
+		if err := cursor.Decode(&receipt); err != nil {
+			return nil, fmt.Errorf("decode receipt: %w", err)
+		}
+		key := receipt.MessageID.Hex()
+		a := byMsg[key]
+		if a == nil {
+			a = &agg{}
+			byMsg[key] = a
+		}
+		a.total++
+		switch receipt.Status {
+		case model.MessageStatusRead:
+			a.read++
+			a.delivered++
+		case model.MessageStatusDelivered:
+			a.delivered++
+		}
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, fmt.Errorf("iterate receipts: %w", err)
+	}
+	for id, a := range byMsg {
+		if a.total == 0 {
+			out[id] = model.MessageStatusSent
+			continue
+		}
+		if a.read == a.total {
+			out[id] = model.MessageStatusRead
+			continue
+		}
+		if a.delivered == a.total {
+			out[id] = model.MessageStatusDelivered
+			continue
+		}
+		out[id] = model.MessageStatusSent
+	}
+	return out, nil
 }
 
 // FindReceiptsByMessageIDsForUser returns the user's receipts for the given message IDs.

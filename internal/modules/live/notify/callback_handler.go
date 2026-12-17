@@ -42,28 +42,36 @@ func (h *CallbackHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad body", http.StatusBadRequest)
 		return
 	}
-	messageID, userID := extractCallbackIDs(raw)
+	messageID, userID, jpushMsgID := extractCallbackIDs(raw)
 	if messageID != "" {
-		h.Tracker.ConfirmByCallback(r.Context(), messageID, userID)
+		h.Tracker.ConfirmByCallback(r.Context(), messageID, userID, jpushMsgID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func extractCallbackIDs(raw []byte) (messageID, userID string) {
+func extractCallbackIDs(raw []byte) (messageID, userID, jpushMsgID string) {
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return "", ""
+		return "", "", ""
 	}
 	// Common shapes: {params:{...}}, {callback:{params:{...}}}, flat extras.
 	if params, ok := root["params"].(map[string]any); ok {
 		messageID = asString(params["message_id"])
 		userID = asString(params["user_id"])
+		jpushMsgID = asString(params["msg_id"])
+		if jpushMsgID == "" {
+			jpushMsgID = asString(params["jpush_msg_id"])
+		}
 	}
 	if messageID == "" {
 		if cb, ok := root["callback"].(map[string]any); ok {
 			if params, ok := cb["params"].(map[string]any); ok {
 				messageID = asString(params["message_id"])
 				userID = asString(params["user_id"])
+				jpushMsgID = asString(params["msg_id"])
+				if jpushMsgID == "" {
+					jpushMsgID = asString(params["jpush_msg_id"])
+				}
 			}
 		}
 	}
@@ -71,7 +79,10 @@ func extractCallbackIDs(raw []byte) (messageID, userID string) {
 		messageID = asString(root["message_id"])
 		userID = asString(root["user_id"])
 	}
-	return messageID, userID
+	if jpushMsgID == "" {
+		jpushMsgID = asString(root["msg_id"])
+	}
+	return messageID, userID, jpushMsgID
 }
 
 func asString(v any) string {

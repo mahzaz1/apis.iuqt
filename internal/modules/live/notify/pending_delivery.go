@@ -22,6 +22,7 @@ type PendingDelivery struct {
 	ConversationID  bson.ObjectID `bson:"conversation_id"`
 	Group           bool          `bson:"group"`
 	CreatedAt       time.Time     `bson:"created_at"`
+	NextCheckAt     time.Time     `bson:"next_check_at,omitempty"`
 	LastCheckedAt   time.Time     `bson:"last_checked_at,omitempty"`
 	CheckAttempts   int           `bson:"check_attempts"`
 }
@@ -58,6 +59,13 @@ func (s *PendingDeliveryStore) EnsureIndexes(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ensure push pending jpush idx: %w", err)
 	}
+	_, err = s.col.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "next_check_at", Value: 1}},
+		Options: options.Index().SetName("idx_next_check"),
+	})
+	if err != nil {
+		return fmt.Errorf("ensure push pending next_check idx: %w", err)
+	}
 	return nil
 }
 
@@ -79,7 +87,7 @@ func (s *PendingDeliveryStore) Insert(ctx context.Context, row PendingDelivery) 
 	return nil
 }
 
-// ListDue returns pending rows due for a status check.
+// ListDue returns pending rows whose next_check_at is due.
 func (s *PendingDeliveryStore) ListDue(ctx context.Context, limit int64) ([]PendingDelivery, error) {
 	if s == nil || s.col == nil {
 		return nil, nil
@@ -87,9 +95,16 @@ func (s *PendingDeliveryStore) ListDue(ctx context.Context, limit int64) ([]Pend
 	if limit <= 0 {
 		limit = 50
 	}
-	// Prefer older unchecked / rarely checked first.
-	opts := options.Find().SetSort(bson.D{{Key: "check_attempts", Value: 1}, {Key: "created_at", Value: 1}}).SetLimit(limit)
-	cur, err := s.col.Find(ctx, bson.M{}, opts)
+	now := time.Now().UTC()
+	filter := bson.M{
+		"$or": []bson.M{
+			{"next_check_at": bson.M{"$lte": now}},
+			{"next_check_at": bson.M{"$exists": false}},
+			{"next_check_at": time.Time{}},
+		},
+	}
+	opts := options.Find().SetSort(bson.D{{Key: "next_check_at", Value: 1}, {Key: "created_at", Value: 1}}).SetLimit(limit)
+	cur, err := s.col.Find(ctx, filter, opts)
 	if err != nil {
 		return nil, fmt.Errorf("list pending push delivery: %w", err)
 	}
@@ -101,13 +116,20 @@ func (s *PendingDeliveryStore) ListDue(ctx context.Context, limit int64) ([]Pend
 	return out, nil
 }
 
-// MarkChecked bumps check metadata.
-func (s *PendingDeliveryStore) MarkChecked(ctx context.Context, id bson.ObjectID) error {
+// MarkChecked bumps check metadata and schedules the next poll.
+func (s *PendingDeliveryStore) MarkChecked(ctx context.Context, id bson.ObjectID, nextDelay time.Duration) error {
 	if s == nil || s.col == nil || id.IsZero() {
 		return nil
 	}
+	if nextDelay <= 0 {
+		nextDelay = 30 * time.Second
+	}
+	now := time.Now().UTC()
 	_, err := s.col.UpdateByID(ctx, id, bson.M{
-		"$set": bson.M{"last_checked_at": time.Now().UTC()},
+		"$set": bson.M{
+			"last_checked_at": now,
+			"next_check_at":   now.Add(nextDelay),
+		},
 		"$inc": bson.M{"check_attempts": 1},
 	})
 	return err

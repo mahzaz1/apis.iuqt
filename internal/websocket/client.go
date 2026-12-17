@@ -511,7 +511,10 @@ func (c *Client) dispatchPrivateMessageNew(msg *service.MessageResponse) {
 	// Live socket got message.new; still tray-push unless user is viewing this chat.
 	if c.hub != nil && c.hub.ShouldPushMessage(receiverID, msg.ConversationID) {
 		c.pushNewMessageTray(receiverID, msg)
+		return
 	}
+	// Viewing this chat: schedule delayed fallback if ACK never arrives (B3).
+	c.schedulePushFallback(receiverID, msg)
 }
 
 func (c *Client) dispatchGroupMessageNew(msg *service.MessageResponse) {
@@ -543,7 +546,20 @@ func (c *Client) dispatchGroupMessageNew(msg *service.MessageResponse) {
 		}
 		if c.hub != nil && c.hub.ShouldPushMessage(recipientID, msg.ConversationID) {
 			c.pushNewMessageTray(recipientID, msg)
+			continue
 		}
+		c.schedulePushFallback(recipientID, msg)
+	}
+}
+
+func (c *Client) schedulePushFallback(recipientID bson.ObjectID, msg *service.MessageResponse) {
+	if c == nil || c.hub == nil || msg == nil || recipientID.IsZero() {
+		return
+	}
+	if sched, ok := c.hub.messagePush.(interface {
+		SchedulePushFallback(recipientID bson.ObjectID, msg *service.MessageResponse)
+	}); ok {
+		sched.SchedulePushFallback(recipientID, msg)
 	}
 }
 

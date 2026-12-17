@@ -225,13 +225,17 @@ func run() error {
 		fmt.Println("LiveKit not configured (set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET); call start will return 502")
 	}
 
-	pushSender, pushStatus, pushNote := notify.NewPushSender(notify.JPushConfig{
+	pushSender, pushStatus, pushNote, pushErr := notify.NewPushSender(notify.JPushConfig{
 		AppKey:         cfg.JPushAppKey,
 		MasterSecret:   cfg.JPushMasterSecret,
 		APNsProduction: cfg.JPushAPNsProduction,
 		CallbackURL:    cfg.JPushCallbackURL,
+		Required:       cfg.JPushRequired,
 	}, notify.RepoTokenSource{Repo: devicesRepo})
 	fmt.Println(pushNote)
+	if pushErr != nil {
+		return fmt.Errorf("push provider: %w", pushErr)
+	}
 	chatHTTP.SetPush(pushSender)
 	social.SetPush(pushSender)
 
@@ -241,8 +245,15 @@ func run() error {
 		Marker:   chatHTTP.DeliveryMarker(),
 		Notifier: chatHTTP,
 	}
+	pushFallback := &notify.PushFallbackScheduler{
+		Push:     pushSender,
+		Delivery: deliveryTracker,
+		Delay:    notify.DefaultPushFallbackDelay,
+	}
+	deliveryTracker.Fallback = pushFallback
 	chatHTTP.SetDeliveryTracker(deliveryTracker)
-	notify.StartDeliveryPoller(ctx, deliveryTracker, 5*time.Second)
+	chatHTTP.SetPushFallback(pushFallback)
+	notify.StartDeliveryPoller(ctx, deliveryTracker, 15*time.Second)
 	if cfg.JPushCallbackURL != "" {
 		fmt.Printf("JPush delivery callback enabled (%s)\n", cfg.JPushCallbackURL)
 	}

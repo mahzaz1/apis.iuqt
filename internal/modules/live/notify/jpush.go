@@ -17,7 +17,6 @@ import (
 
 const (
 	jpushPushURL       = "https://api.jpush.cn/v3/push"
-	jpushReportStatus  = "https://report.jpush.cn/v3/status/message"
 	jpushMaxAudience   = 1000
 	jpushDeliveredCode = 0 // registration_id status: 0 = 送达 (reached device)
 )
@@ -30,6 +29,8 @@ type JPushConfig struct {
 	APNsProduction bool
 	// CallbackURL optional VIP delivery callback (must be allowlisted in JPush console).
 	CallbackURL string
+	// Required when true: missing credentials is a hard configuration error (B1).
+	Required bool
 	// APIBase overrides the push host (tests). Empty uses https://api.jpush.cn.
 	APIBase string
 	// ReportBase overrides report host (tests). Empty uses https://report.jpush.cn.
@@ -41,6 +42,18 @@ type JPushConfig struct {
 // Configured reports whether AppKey and Master Secret are set.
 func (c JPushConfig) Configured() bool {
 	return strings.TrimSpace(c.AppKey) != "" && strings.TrimSpace(c.MasterSecret) != ""
+}
+
+// MaskedAppKey returns a safe log fragment of the AppKey.
+func (c JPushConfig) MaskedAppKey() string {
+	k := strings.TrimSpace(c.AppKey)
+	if len(k) <= 8 {
+		if k == "" {
+			return "(missing)"
+		}
+		return k[:2] + "…"
+	}
+	return k[:4] + "…" + k[len(k)-4:]
 }
 
 // JPushPush sends notifications via JPush REST API v3 (registration_id audience).
@@ -70,15 +83,15 @@ func (p *JPushPush) SendToUsers(ctx context.Context, userIDs []bson.ObjectID, pa
 	return err
 }
 
-// SendToUsersWithReceipt pushes and returns the JPush msg_id + registration IDs used.
+// SendToUsersWithReceipt pushes and returns per-batch provider msg_ids + RIDs.
 func (p *JPushPush) SendToUsersWithReceipt(ctx context.Context, userIDs []bson.ObjectID, payload PushPayload) (*PushReceipt, error) {
 	if p == nil || len(userIDs) == 0 || p.tokens == nil {
-		return nil, nil
+		return &PushReceipt{Outcome: PushOutcomeNoTarget}, nil
 	}
 	items, err := p.tokens.ListTokensByUsers(ctx, userIDs)
 	if err != nil {
 		log.Printf("jpush list tokens failed: %v", err)
-		return nil, nil
+		return &PushReceipt{Outcome: PushOutcomeLookupErr}, fmt.Errorf("jpush list tokens: %w", err)
 	}
 	ids := make([]string, 0, len(items))
 	seen := map[string]struct{}{}
@@ -94,28 +107,50 @@ func (p *JPushPush) SendToUsersWithReceipt(ctx context.Context, userIDs []bson.O
 		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
-		return nil, nil
+		return &PushReceipt{Outcome: PushOutcomeNoTarget}, nil
 	}
 
-	out := &PushReceipt{RegistrationIDs: ids}
+	out := &PushReceipt{
+		RegistrationIDs: ids,
+		Batches:         make([]PushBatchReceipt, 0, (len(ids)+jpushMaxAudience-1)/jpushMaxAudience),
+	}
+	var accepted, failed int
 	for start := 0; start < len(ids); start += jpushMaxAudience {
 		end := start + jpushMaxAudience
 		if end > len(ids) {
 			end = len(ids)
 		}
-		msgID, err := p.pushBatch(ctx, ids[start:end], payload)
+		batchIDs := ids[start:end]
+		msgID, err := p.pushBatch(ctx, batchIDs, payload)
 		if err != nil {
 			log.Printf("jpush push failed: %v", err)
+			failed++
 			continue
 		}
-		if msgID != "" {
+		if msgID == "" {
+			failed++
+			continue
+		}
+		accepted++
+		out.Batches = append(out.Batches, PushBatchReceipt{
+			MsgID:           msgID,
+			RegistrationIDs: append([]string(nil), batchIDs...),
+		})
+		if out.MsgID == "" {
 			out.MsgID = msgID
 		}
 	}
-	if out.MsgID == "" {
+	switch {
+	case accepted == 0:
+		out.Outcome = PushOutcomeFailed
+		return out, fmt.Errorf("jpush: all batches failed")
+	case failed > 0:
+		out.Outcome = PushOutcomePartial
+		return out, nil
+	default:
+		out.Outcome = PushOutcomeAccepted
 		return out, nil
 	}
-	return out, nil
 }
 
 func (p *JPushPush) pushBatch(ctx context.Context, registrationIDs []string, payload PushPayload) (string, error) {
@@ -190,14 +225,9 @@ func (p *JPushPush) pushBatch(ctx context.Context, registrationIDs []string, pay
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		var okBody struct {
-			MsgID any `json:"msg_id"`
-		}
-		_ = json.Unmarshal(respBody, &okBody)
-		return jpushMsgIDString(okBody.MsgID), nil
+		return parseJPushMsgID(respBody), nil
 	}
 
-	// Drop obviously invalid registration IDs when JPush reports them.
 	var errBody struct {
 		Error struct {
 			Code    int    `json:"code"`
@@ -205,12 +235,9 @@ func (p *JPushPush) pushBatch(ctx context.Context, registrationIDs []string, pay
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(respBody, &errBody)
-	if errBody.Error.Code == 1011 || strings.Contains(strings.ToLower(errBody.Error.Message), "registration") {
-		for _, id := range registrationIDs {
-			if delErr := p.tokens.DeleteByToken(ctx, id); delErr != nil {
-				log.Printf("jpush delete invalid registration_id failed: %v", delErr)
-			}
-		}
+	// 1011 = no valid target in audience — do NOT mass-delete stored RIDs (B2).
+	if errBody.Error.Code == 1011 {
+		log.Printf("jpush 1011 no eligible target (batch_size=%d); leaving stored registration_ids untouched", len(registrationIDs))
 	}
 	// Callback URL not allowlisted — retry once without callback.
 	if errBody.Error.Code == 1018 && body["callback"] != nil {
@@ -232,15 +259,23 @@ func (p *JPushPush) pushBatch(ctx context.Context, registrationIDs []string, pay
 		defer resp2.Body.Close()
 		respBody2, _ := io.ReadAll(io.LimitReader(resp2.Body, 64<<10))
 		if resp2.StatusCode >= 200 && resp2.StatusCode < 300 {
-			var okBody struct {
-				MsgID any `json:"msg_id"`
-			}
-			_ = json.Unmarshal(respBody2, &okBody)
-			return jpushMsgIDString(okBody.MsgID), nil
+			return parseJPushMsgID(respBody2), nil
 		}
 		return "", fmt.Errorf("jpush status=%d body=%s", resp2.StatusCode, strings.TrimSpace(string(respBody2)))
 	}
 	return "", fmt.Errorf("jpush status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+}
+
+func parseJPushMsgID(raw []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var okBody struct {
+		MsgID any `json:"msg_id"`
+	}
+	if err := dec.Decode(&okBody); err != nil {
+		return ""
+	}
+	return jpushMsgIDString(okBody.MsgID)
 }
 
 func jpushMsgIDString(v any) string {
@@ -249,10 +284,11 @@ func jpushMsgIDString(v any) string {
 		return ""
 	case string:
 		return strings.TrimSpace(t)
-	case float64:
-		return strconv.FormatInt(int64(t), 10)
 	case json.Number:
 		return t.String()
+	case float64:
+		// Prefer UseNumber path; keep integer formatting if float slips through.
+		return strconv.FormatInt(int64(t), 10)
 	default:
 		s := strings.TrimSpace(fmt.Sprint(t))
 		if s == "<nil>" {
@@ -262,9 +298,20 @@ func jpushMsgIDString(v any) string {
 	}
 }
 
-// QueryRegistrationDelivery returns true if any registration_id has status 0 (送达).
+// QueryRegistrationDelivery returns true if any requested registration_id has
+// explicit status 0 (送达) for this provider msg_id.
 func (p *JPushPush) QueryRegistrationDelivery(ctx context.Context, msgID string, registrationIDs []string) (bool, error) {
 	if p == nil || strings.TrimSpace(msgID) == "" || len(registrationIDs) == 0 {
+		return false, nil
+	}
+	wanted := map[string]struct{}{}
+	for _, id := range registrationIDs {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			wanted[id] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
 		return false, nil
 	}
 	base := strings.TrimRight(p.cfg.ReportBase, "/")
@@ -294,14 +341,22 @@ func (p *JPushPush) QueryRegistrationDelivery(ctx context.Context, msgID string,
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return false, fmt.Errorf("jpush status query status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
+	dec := json.NewDecoder(bytes.NewReader(respBody))
+	dec.UseNumber()
 	var parsed map[string]struct {
-		Status int `json:"status"`
+		Status *int `json:"status"`
 	}
-	if err := json.Unmarshal(respBody, &parsed); err != nil {
+	if err := dec.Decode(&parsed); err != nil {
 		return false, err
 	}
-	for _, st := range parsed {
-		if st.Status == jpushDeliveredCode {
+	for rid, st := range parsed {
+		if _, ok := wanted[rid]; !ok {
+			continue
+		}
+		if st.Status == nil {
+			continue // absent/null is not delivered
+		}
+		if *st.Status == jpushDeliveredCode {
 			return true, nil
 		}
 	}

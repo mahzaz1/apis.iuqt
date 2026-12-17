@@ -80,6 +80,8 @@ type Config struct {
 	JPushAPNsProduction bool
 	// JPushCallbackURL public HTTPS URL for 送达回执 (VIP; must match JPush console).
 	JPushCallbackURL string
+	// JPushRequired when true refuses silent LoggingPush fallback (B1).
+	JPushRequired bool
 }
 
 // Load reads configuration from the environment.
@@ -199,6 +201,14 @@ func Load() (*Config, error) {
 		JPushMasterSecret:   strings.TrimSpace(os.Getenv("JPUSH_MASTER_SECRET")),
 		JPushAPNsProduction: envBool("JPUSH_APNS_PRODUCTION", false),
 		JPushCallbackURL:    strings.TrimSpace(os.Getenv("JPUSH_CALLBACK_URL")),
+		JPushRequired:       envBool("JPUSH_REQUIRED", false),
+	}
+	// Production defaults to requiring real JPush unless explicitly disabled.
+	if !envBoolSet("JPUSH_REQUIRED") {
+		env := strings.ToLower(cfg.AppEnv)
+		if env == "production" || env == "prod" {
+			cfg.JPushRequired = true
+		}
 	}
 
 	if cfg.Region == "" {
@@ -295,6 +305,10 @@ func envBool(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+func envBoolSet(key string) bool {
+	return strings.TrimSpace(os.Getenv(key)) != ""
 }
 
 func firstNonEmpty(values ...string) string {

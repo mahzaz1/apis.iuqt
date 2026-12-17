@@ -25,6 +25,7 @@ type Handler struct {
 	hub      *appws.Hub
 	push     notify.PushSender
 	delivery *notify.DeliveryTracker
+	fallback *notify.PushFallbackScheduler
 }
 
 // New creates a chat HTTP handler.
@@ -50,6 +51,17 @@ func (h *Handler) SetDeliveryTracker(tracker *notify.DeliveryTracker) {
 		return
 	}
 	h.delivery = tracker
+}
+
+// SetPushFallback attaches delayed tray push when presence initially suppresses (B3).
+func (h *Handler) SetPushFallback(fallback *notify.PushFallbackScheduler) {
+	if h == nil {
+		return
+	}
+	h.fallback = fallback
+	if h.delivery != nil {
+		h.delivery.Fallback = fallback
+	}
 }
 
 // PushNewMessage implements appws.MessagePushNotifier for offline recipients.
@@ -552,6 +564,13 @@ func (h *Handler) MarkDelivered(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeServiceError(w, err)
 		return
+	}
+	if h.delivery != nil {
+		for _, id := range req.MessageIDs {
+			if mid, err := bson.ObjectIDFromHex(id); err == nil {
+				h.delivery.CancelFallback(mid, recipientID)
+			}
+		}
 	}
 
 	h.notifyDeliveredBatch(result)
@@ -1149,6 +1168,8 @@ func (h *Handler) notifyOutgoingMessage(msg *service.MessageResponse) {
 			// Do not mark delivered on WS enqueue — client ACK / JPush 送达 only.
 			if h.hub.ShouldPushMessage(receiverID, msg.ConversationID) {
 				h.PushNewMessageTray(receiverID, msg)
+			} else {
+				h.SchedulePushFallback(receiverID, msg)
 			}
 		}
 		return
@@ -1181,8 +1202,34 @@ func (h *Handler) notifyOutgoingMessage(msg *service.MessageResponse) {
 		}
 		if h.hub.ShouldPushMessage(recipientID, msg.ConversationID) {
 			h.PushNewMessageTray(recipientID, msg)
+		} else {
+			h.SchedulePushFallback(recipientID, msg)
 		}
 	}
+}
+
+// SchedulePushFallback implements delayed tray push when presence suppresses (B3).
+func (h *Handler) SchedulePushFallback(recipientID bson.ObjectID, msg *service.MessageResponse) {
+	h.schedulePushFallback(recipientID, msg)
+}
+
+func (h *Handler) schedulePushFallback(recipientID bson.ObjectID, msg *service.MessageResponse) {
+	if h == nil || h.fallback == nil || msg == nil || recipientID.IsZero() {
+		return
+	}
+	mid, err := bson.ObjectIDFromHex(msg.ID)
+	if err != nil {
+		return
+	}
+	cid, err := bson.ObjectIDFromHex(msg.ConversationID)
+	if err != nil {
+		return
+	}
+	payload := messagePushPayload(msg)
+	payload.UserID = recipientID.Hex()
+	h.fallback.Schedule(recipientID, notify.ConversationMessageRef{
+		MessageID: mid, ConversationID: cid, Group: msg.ReceiverID == "",
+	}, payload)
 }
 
 func (h *Handler) notifySingleDelivered(receipt *service.DeliveredReceipt) {

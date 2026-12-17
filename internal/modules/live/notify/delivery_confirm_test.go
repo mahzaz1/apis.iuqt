@@ -53,37 +53,47 @@ type fakeNotifier struct {
 
 func (f *fakeNotifier) NotifyMessageDelivered(DeliveredNotify) { f.n++ }
 
-type fakeStatus struct {
-	ok  bool
-	err error
-}
-
-func (f fakeStatus) QueryRegistrationDelivery(context.Context, string, []string) (bool, error) {
-	return f.ok, f.err
-}
-
-func TestConfirmByCallbackPrivate(t *testing.T) {
+func TestConfirmByCallbackRequiresPending(t *testing.T) {
 	t.Parallel()
 	marker := &fakeMarker{}
 	notifier := &fakeNotifier{}
 	tracker := &DeliveryTracker{Marker: marker, Notifier: notifier}
 	mid := bson.NewObjectID().Hex()
-	tracker.ConfirmByCallback(context.Background(), mid, "")
+	tracker.ConfirmByCallback(context.Background(), mid, "", "")
+	if marker.privateCalls != 0 || notifier.n != 0 {
+		t.Fatalf("expected no confirm without pending, private=%d notifies=%d", marker.privateCalls, notifier.n)
+	}
+}
+
+func TestConfirmByCallbackWithPending(t *testing.T) {
+	t.Parallel()
+	marker := &fakeMarker{}
+	notifier := &fakeNotifier{}
+	mid := bson.NewObjectID()
+	rid := bson.NewObjectID()
+	tracker := &DeliveryTracker{Marker: marker, Notifier: notifier}
+	tracker.applyPending(context.Background(), PendingDelivery{
+		MessageID:   mid,
+		RecipientID: rid,
+		Group:       false,
+	})
 	if marker.privateCalls != 1 || notifier.n != 1 {
 		t.Fatalf("privateCalls=%d notifies=%d", marker.privateCalls, notifier.n)
 	}
 }
 
-func TestConfirmByCallbackGroupFallsBackWhenPrivateNoop(t *testing.T) {
+func TestConfirmByCallbackGroupPending(t *testing.T) {
 	t.Parallel()
 	marker := &fakeMarker{privateNoop: true}
 	notifier := &fakeNotifier{}
 	tracker := &DeliveryTracker{Marker: marker, Notifier: notifier}
-	mid := bson.NewObjectID().Hex()
+	mid := bson.NewObjectID()
 	uid := bson.NewObjectID()
-	tracker.ConfirmByCallback(context.Background(), mid, uid.Hex())
-	if marker.privateCalls != 1 || marker.groupCalls != 1 || marker.lastGroupUID != uid || notifier.n != 1 {
-		t.Fatalf("private=%d group=%d uid=%s notifies=%d", marker.privateCalls, marker.groupCalls, marker.lastGroupUID.Hex(), notifier.n)
+	tracker.applyPending(context.Background(), PendingDelivery{
+		MessageID: mid, RecipientID: uid, Group: true,
+	})
+	if marker.groupCalls != 1 || marker.lastGroupUID != uid || notifier.n != 1 {
+		t.Fatalf("group=%d uid=%s notifies=%d", marker.groupCalls, marker.lastGroupUID.Hex(), notifier.n)
 	}
 }
 
@@ -94,4 +104,13 @@ func TestTrackOfflineSkipsEmptyMsgID(t *testing.T) {
 		MessageID: bson.NewObjectID(),
 	}, &PushReceipt{MsgID: ""})
 	// no panic / no store
+}
+
+func TestJPushMsgIDLosslessNumber(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{"msg_id":9007199254740993}`)
+	got := parseJPushMsgID(raw)
+	if got != "9007199254740993" {
+		t.Fatalf("want exact large id, got %q", got)
+	}
 }

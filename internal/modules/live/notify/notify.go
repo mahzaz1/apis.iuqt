@@ -55,7 +55,13 @@ type PushSender interface {
 // NoopPush ignores push delivery (used when JPush is not configured).
 type NoopPush struct{}
 
-func (NoopPush) SendToUsers(context.Context, []bson.ObjectID, PushPayload) error { return nil }
+func (NoopPush) SendToUsers(context.Context, []bson.ObjectID, PushPayload) error {
+	return nil
+}
+
+func (NoopPush) SendToUsersWithReceipt(context.Context, []bson.ObjectID, PushPayload) (*PushReceipt, error) {
+	return &PushReceipt{Outcome: PushOutcomeSkipped}, nil
+}
 
 // WSNotifier delivers WebSocket envelopes to users.
 type WSNotifier interface {

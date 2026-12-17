@@ -30,6 +30,12 @@ func (m deliveryMarker) ConfirmPrivateDelivered(ctx context.Context, messageID s
 	if r == nil || !r.Changed {
 		return &notify.DeliveredNotify{Changed: false}, nil
 	}
+	if m.h.delivery != nil {
+		if mid, err := bson.ObjectIDFromHex(r.MessageID); err == nil {
+			rid, _ := bson.ObjectIDFromHex(r.UserID)
+			m.h.delivery.CancelFallback(mid, rid)
+		}
+	}
 	return &notify.DeliveredNotify{
 		ConversationID: r.ConversationID,
 		MessageID:      r.MessageID,
@@ -50,6 +56,11 @@ func (m deliveryMarker) ConfirmGroupDelivered(ctx context.Context, messageID str
 	}
 	if r == nil || !r.Changed {
 		return &notify.DeliveredNotify{Changed: false}, nil
+	}
+	if m.h.delivery != nil {
+		if mid, err := bson.ObjectIDFromHex(r.MessageID); err == nil {
+			m.h.delivery.CancelFallback(mid, recipientID)
+		}
 	}
 	return &notify.DeliveredNotify{
 		ConversationID: r.ConversationID,

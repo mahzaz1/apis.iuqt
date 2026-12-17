@@ -91,6 +91,7 @@ type ChatStore interface {
 	MarkGroupReceiptDelivered(ctx context.Context, messageID, userID bson.ObjectID, deliveredAt time.Time) (*model.MessageReceipt, bool, error)
 	FindMessagesByIDs(ctx context.Context, ids []bson.ObjectID) ([]model.Message, error)
 	FindReceiptsByMessageIDsForUser(ctx context.Context, userID bson.ObjectID, messageIDs []bson.ObjectID) (map[string]model.MessageReceipt, error)
+	AggregateOutgoingGroupStatuses(ctx context.Context, messageIDs []bson.ObjectID) (map[string]string, error)
 	MarkMessagesRead(ctx context.Context, conversationID, receiverID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error)
 	MarkGroupReceiptsRead(ctx context.Context, conversationID, readerID bson.ObjectID, messageIDs []bson.ObjectID, readAt time.Time) ([]bson.ObjectID, error)
 	MarkMessagesDeletedForUser(ctx context.Context, conversationID, userID bson.ObjectID, messageIDs []bson.ObjectID, deletedAt time.Time) error
@@ -2182,18 +2183,32 @@ func (s *Service) enrichHistoryItems(ctx context.Context, viewerID bson.ObjectID
 	}
 	if convType == model.ConversationTypeGroup {
 		messageIDs := make([]bson.ObjectID, 0, len(items))
+		outgoingIDs := make([]bson.ObjectID, 0, len(items))
 		for _, item := range items {
-			if oid, err := bson.ObjectIDFromHex(item.MessageID); err == nil {
-				messageIDs = append(messageIDs, oid)
+			oid, err := bson.ObjectIDFromHex(item.MessageID)
+			if err != nil {
+				continue
+			}
+			messageIDs = append(messageIDs, oid)
+			if item.SenderID == viewerID.Hex() {
+				outgoingIDs = append(outgoingIDs, oid)
 			}
 		}
 		receipts, err := s.chat.FindReceiptsByMessageIDsForUser(ctx, viewerID, messageIDs)
 		if err != nil {
 			return err
 		}
+		aggregates, err := s.chat.AggregateOutgoingGroupStatuses(ctx, outgoingIDs)
+		if err != nil {
+			return err
+		}
 		for i := range items {
 			if items[i].SenderID == viewerID.Hex() {
-				items[i].Status = model.MessageStatusSent
+				if status, ok := aggregates[items[i].MessageID]; ok && status != "" {
+					items[i].Status = status
+				} else {
+					items[i].Status = model.MessageStatusSent
+				}
 				continue
 			}
 			if receipt, ok := receipts[items[i].MessageID]; ok {

@@ -41,27 +41,44 @@ type DeliveryTracker struct {
 	Status   DeliveryStatusQuerier
 	Marker   MessageDeliveryMarker
 	Notifier DeliveryNotifier
+	Fallback *PushFallbackScheduler
 }
 
 // TrackOfflineMessagePush stores pending confirmation after a successful JPush accept.
+// One pending row is written per accepted batch so msg_id ↔ RID mapping stays exact (B2).
 func (t *DeliveryTracker) TrackOfflineMessagePush(ctx context.Context, recipientID bson.ObjectID, msg ConversationMessageRef, receipt *PushReceipt) {
-	if t == nil || t.Store == nil || receipt == nil || strings.TrimSpace(receipt.MsgID) == "" || receipt.MsgID == "<nil>" {
+	if t == nil || t.Store == nil || receipt == nil {
 		return
 	}
 	if msg.MessageID.IsZero() || recipientID.IsZero() {
 		return
 	}
-	row := PendingDelivery{
-		JPushMsgID:      strings.TrimSpace(receipt.MsgID),
-		RegistrationIDs: append([]string(nil), receipt.RegistrationIDs...),
-		MessageID:       msg.MessageID,
-		RecipientID:     recipientID,
-		ConversationID:  msg.ConversationID,
-		Group:           msg.Group,
-		CreatedAt:       time.Now().UTC(),
+	batches := receipt.Batches
+	if len(batches) == 0 && strings.TrimSpace(receipt.MsgID) != "" && receipt.MsgID != "<nil>" {
+		batches = []PushBatchReceipt{{
+			MsgID:           strings.TrimSpace(receipt.MsgID),
+			RegistrationIDs: append([]string(nil), receipt.RegistrationIDs...),
+		}}
 	}
-	if err := t.Store.Insert(ctx, row); err != nil {
-		log.Printf("track pending push delivery: %v", err)
+	now := time.Now().UTC()
+	for _, batch := range batches {
+		msgID := strings.TrimSpace(batch.MsgID)
+		if msgID == "" || msgID == "<nil>" || len(batch.RegistrationIDs) == 0 {
+			continue
+		}
+		row := PendingDelivery{
+			JPushMsgID:      msgID,
+			RegistrationIDs: append([]string(nil), batch.RegistrationIDs...),
+			MessageID:       msg.MessageID,
+			RecipientID:     recipientID,
+			ConversationID:  msg.ConversationID,
+			Group:           msg.Group,
+			CreatedAt:       now,
+			NextCheckAt:     now.Add(8 * time.Second),
+		}
+		if err := t.Store.Insert(ctx, row); err != nil {
+			log.Printf("track pending push delivery: %v", err)
+		}
 	}
 }
 
@@ -73,8 +90,9 @@ type ConversationMessageRef struct {
 }
 
 // ConfirmByCallback marks delivered when JPush 送达 callback fires.
-func (t *DeliveryTracker) ConfirmByCallback(ctx context.Context, messageID, recipientID string) {
-	if t == nil || t.Marker == nil {
+// Requires a matched pending provider attempt (B4) — never trusts chat IDs alone.
+func (t *DeliveryTracker) ConfirmByCallback(ctx context.Context, messageID, recipientID, jpushMsgID string) {
+	if t == nil || t.Marker == nil || t.Store == nil {
 		return
 	}
 	mid, err := bson.ObjectIDFromHex(strings.TrimSpace(messageID))
@@ -85,38 +103,16 @@ func (t *DeliveryTracker) ConfirmByCallback(ctx context.Context, messageID, reci
 	if strings.TrimSpace(recipientID) != "" {
 		rid, _ = bson.ObjectIDFromHex(strings.TrimSpace(recipientID))
 	}
-	if t.Store != nil {
-		if row, _ := t.Store.FindByMessage(ctx, mid, rid); row != nil {
-			t.applyPending(ctx, *row)
-			return
-		}
-	}
-	// No pending row: try private first (filter requires receiver_id), then group receipt.
-	t.confirmGroupOrPrivate(ctx, mid, rid)
-}
-
-func (t *DeliveryTracker) confirmGroupOrPrivate(ctx context.Context, messageID, recipientID bson.ObjectID) {
-	n, err := t.Marker.ConfirmPrivateDelivered(ctx, messageID.Hex())
-	if err == nil && n != nil && n.Changed {
-		if t.Notifier != nil {
-			t.Notifier.NotifyMessageDelivered(*n)
-		}
+	row, _ := t.Store.FindByMessage(ctx, mid, rid)
+	if row == nil {
+		log.Printf("jpush callback ignored: no pending attempt message=%s recipient=%s", mid.Hex(), recipientID)
 		return
 	}
-	if recipientID.IsZero() {
-		if err != nil {
-			log.Printf("confirm private delivered: %v", err)
-		}
+	if jp := strings.TrimSpace(jpushMsgID); jp != "" && row.JPushMsgID != "" && jp != row.JPushMsgID {
+		log.Printf("jpush callback ignored: msg_id mismatch pending=%s got=%s", row.JPushMsgID, jp)
 		return
 	}
-	n2, err2 := t.Marker.ConfirmGroupDelivered(ctx, messageID.Hex(), recipientID)
-	if err2 != nil {
-		log.Printf("confirm group delivered: %v", err2)
-		return
-	}
-	if n2 != nil && n2.Changed && t.Notifier != nil {
-		t.Notifier.NotifyMessageDelivered(*n2)
-	}
+	t.applyPending(ctx, *row)
 }
 
 func (t *DeliveryTracker) applyPending(ctx context.Context, row PendingDelivery) {
@@ -135,6 +131,9 @@ func (t *DeliveryTracker) applyPending(ctx context.Context, row PendingDelivery)
 		t.Notifier.NotifyMessageDelivered(*n)
 	}
 	_ = t.Store.Delete(ctx, row.ID)
+	if t.Fallback != nil {
+		t.Fallback.Cancel(row.MessageID, row.RecipientID)
+	}
 }
 
 // PollOnce checks pending JPush deliveries via status API (VIP). Safe if VIP unavailable.
@@ -148,10 +147,12 @@ func (t *DeliveryTracker) PollOnce(ctx context.Context) {
 		return
 	}
 	for _, row := range rows {
-		_ = t.Store.MarkChecked(ctx, row.ID)
+		next := nextPollDelay(row.CheckAttempts)
+		_ = t.Store.MarkChecked(ctx, row.ID, next)
 		ok, qErr := t.Status.QueryRegistrationDelivery(ctx, row.JPushMsgID, row.RegistrationIDs)
 		if qErr != nil {
-			// Likely non-VIP or transient — keep pending for client ack / later retry.
+			// Likely non-VIP, 401/403/429, or transient — keep pending for client ACK / later retry.
+			log.Printf("jpush status poll error msg_id=%s: %v", row.JPushMsgID, qErr)
 			continue
 		}
 		if !ok {
@@ -159,6 +160,30 @@ func (t *DeliveryTracker) PollOnce(ctx context.Context) {
 		}
 		t.applyPending(ctx, row)
 	}
+}
+
+func nextPollDelay(attempts int) time.Duration {
+	// Bounded backoff so we do not hammer the report API (B4).
+	switch {
+	case attempts <= 0:
+		return 15 * time.Second
+	case attempts == 1:
+		return 30 * time.Second
+	case attempts == 2:
+		return 60 * time.Second
+	case attempts < 8:
+		return 2 * time.Minute
+	default:
+		return 5 * time.Minute
+	}
+}
+
+// CancelFallback stops a delayed tray push after authenticated ACK/read.
+func (t *DeliveryTracker) CancelFallback(messageID, recipientID bson.ObjectID) {
+	if t == nil || t.Fallback == nil {
+		return
+	}
+	t.Fallback.Cancel(messageID, recipientID)
 }
 
 // StartDeliveryPoller runs periodic JPush 送达 status checks.

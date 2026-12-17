@@ -133,7 +133,10 @@ func TestFirebasePushSendEachErrorDoesNotFail(t *testing.T) {
 }
 
 func TestNewPushSenderFallsBackWithoutCredentials(t *testing.T) {
-	sender, querier, note := NewPushSender(JPushConfig{}, &memTokens{})
+	sender, querier, note, err := NewPushSender(JPushConfig{}, &memTokens{})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
 	if _, ok := sender.(LoggingPush); !ok {
 		t.Fatalf("expected LoggingPush, got %T (%s)", sender, note)
 	}
@@ -142,11 +145,21 @@ func TestNewPushSenderFallsBackWithoutCredentials(t *testing.T) {
 	}
 }
 
+func TestNewPushSenderRequiredFailsWithoutCredentials(t *testing.T) {
+	_, _, _, err := NewPushSender(JPushConfig{Required: true}, &memTokens{})
+	if err == nil {
+		t.Fatal("expected error when JPush required")
+	}
+}
+
 func TestNewPushSenderUsesJPushWhenConfigured(t *testing.T) {
-	sender, querier, note := NewPushSender(JPushConfig{
+	sender, querier, note, err := NewPushSender(JPushConfig{
 		AppKey:       "demo-app-key",
 		MasterSecret: "demo-master-secret",
 	}, &memTokens{})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
 	if _, ok := sender.(*JPushPush); !ok {
 		t.Fatalf("expected *JPushPush, got %T note=%s", sender, note)
 	}

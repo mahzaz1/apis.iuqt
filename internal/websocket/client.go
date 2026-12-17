@@ -42,6 +42,11 @@ type ChatService interface {
 const (
 	appStateForeground = "foreground"
 	appStateBackground = "background"
+
+	// visibilityFreshFor is how long a client.visibility report stays trusted for
+	// suppressing tray pushes. After a force-kill the socket can linger as a
+	// zombie; stale "viewing chat" must not block JPush forever.
+	visibilityFreshFor = 30 * time.Second
 )
 
 // Client is one authenticated WebSocket connection.
@@ -67,6 +72,7 @@ type Client struct {
 	visMu                sync.RWMutex
 	appState             string // foreground (default) | background
 	activeConversationID string
+	lastVisibilityAt     time.Time
 }
 
 // NewClient creates a client bound to a hub and underlying connection.
@@ -75,12 +81,13 @@ func NewClient(hub *Hub, chat ChatService, userID bson.ObjectID, conn *websocket
 		ID:        bson.NewObjectID().Hex(),
 		UserID:    userID,
 		hub:       hub,
-		chat:      chat,
-		conn:      conn,
-		send:      make(chan []byte, sendBufferSize),
-		done:      make(chan struct{}),
-		recentNew: make(map[string]struct{}),
-		appState:  appStateForeground,
+		chat:             chat,
+		conn:             conn,
+		send:             make(chan []byte, sendBufferSize),
+		done:             make(chan struct{}),
+		recentNew:        make(map[string]struct{}),
+		appState:         appStateForeground,
+		lastVisibilityAt: time.Now().UTC(),
 	}
 }
 
@@ -104,7 +111,8 @@ func (c *Client) ActiveConversationID() string {
 	return c.activeConversationID
 }
 
-// IsViewingConversation reports whether this connection is foregrounded on that chat.
+// IsViewingConversation reports whether this connection is foregrounded on that chat
+// with a fresh visibility report (stale zombies do not suppress push).
 func (c *Client) IsViewingConversation(conversationID string) bool {
 	if c == nil || strings.TrimSpace(conversationID) == "" {
 		return false
@@ -112,6 +120,9 @@ func (c *Client) IsViewingConversation(conversationID string) bool {
 	c.visMu.RLock()
 	defer c.visMu.RUnlock()
 	if c.appState == appStateBackground {
+		return false
+	}
+	if c.lastVisibilityAt.IsZero() || time.Since(c.lastVisibilityAt) > visibilityFreshFor {
 		return false
 	}
 	return c.activeConversationID != "" && c.activeConversationID == conversationID
@@ -124,6 +135,7 @@ func (c *Client) SetVisibility(appState, conversationID string, clearConversatio
 	}
 	c.visMu.Lock()
 	defer c.visMu.Unlock()
+	c.lastVisibilityAt = time.Now().UTC()
 	switch strings.ToLower(strings.TrimSpace(appState)) {
 	case appStateBackground:
 		c.appState = appStateBackground
@@ -489,18 +501,14 @@ func (c *Client) dispatchPrivateMessageNew(msg *service.MessageResponse) {
 		return
 	}
 
-	// Offline receivers get zero deliveries; push + history sync / delivery-ack cover them.
+	// WhatsApp-like ticks: WS enqueue alone must NOT mark delivered (zombie sockets
+	// would fake grey ticks). Grey = client ACK or JPush device 送达 only.
 	deliveredCount := c.hub.SendMessageNewToUser(receiverID, msg.ID, payload)
 	if deliveredCount == 0 {
 		c.pushNewMessage(receiverID, msg)
 		return
 	}
-
-	receipt, err := c.chat.MarkMessageDelivered(context.Background(), msg.ID)
-	if err == nil && receipt != nil && receipt.Changed {
-		c.emitDelivered(receipt)
-	}
-	// Minimized / other screen: still JPush even though WS delivered (WhatsApp-like).
+	// Live socket got message.new; still tray-push unless user is viewing this chat.
 	if c.hub != nil && c.hub.ShouldPushMessage(receiverID, msg.ConversationID) {
 		c.pushNewMessageTray(receiverID, msg)
 	}
@@ -532,10 +540,6 @@ func (c *Client) dispatchGroupMessageNew(msg *service.MessageResponse) {
 		if deliveredCount == 0 {
 			c.pushNewMessage(recipientID, msg)
 			continue
-		}
-		receipt, err := c.chat.MarkGroupMessageDelivered(context.Background(), msg.ID, recipientID)
-		if err == nil && receipt != nil && receipt.Changed {
-			c.emitDelivered(receipt)
 		}
 		if c.hub != nil && c.hub.ShouldPushMessage(recipientID, msg.ConversationID) {
 			c.pushNewMessageTray(recipientID, msg)

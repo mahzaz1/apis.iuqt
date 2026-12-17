@@ -242,11 +242,9 @@ func TestHandleGroupMessageFanout(t *testing.T) {
 	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageSent)
 	assertEnvelopeType(t, readPayload(t, clientA.send), EventMessageNew)
 	assertEnvelopeType(t, readPayload(t, clientB.send), EventMessageNew)
-	// Two delivered acks (one per online member).
-	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
-	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
-	if stub.deliverCalls != 2 {
-		t.Fatalf("expected 2 group deliver calls, got %d", stub.deliverCalls)
+	// WhatsApp-like: WS fan-out alone must not mark delivered (needs ACK / JPush 送达).
+	if stub.deliverCalls != 0 {
+		t.Fatalf("online group fan-out must not auto-deliver, deliverCalls=%d", stub.deliverCalls)
 	}
 }
 
@@ -290,7 +288,9 @@ func TestHandleMessageSendIncludesUnreadCount(t *testing.T) {
 	newPayload := readPayload(t, receiver.send)
 	assertEnvelopeType(t, newPayload, EventMessageNew)
 	assertUnreadCount(t, newPayload, 3)
-	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
+	if stub.deliverCalls != 0 {
+		t.Fatalf("online private fan-out must not auto-deliver, deliverCalls=%d", stub.deliverCalls)
+	}
 }
 
 func TestHandleMessageSendOfflineReceiverStaysSent(t *testing.T) {
@@ -458,7 +458,9 @@ func TestHandleMessageSendImageNotifiesReceiver(t *testing.T) {
 	if data["url"] != mediaURL {
 		t.Fatalf("expected retrieval url, got %+v", data["url"])
 	}
-	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
+	if stub.deliverCalls != 0 {
+		t.Fatalf("image fan-out must not auto-deliver, deliverCalls=%d", stub.deliverCalls)
+	}
 }
 
 func TestHandleMessageSendVideoNotifiesReceiver(t *testing.T) {
@@ -518,7 +520,9 @@ func TestHandleMessageSendVideoNotifiesReceiver(t *testing.T) {
 	if data["message_type"] != "video" || data["media_id"] != mediaID.Hex() || data["url"] != mediaURL {
 		t.Fatalf("unexpected message.new data: %+v", data)
 	}
-	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
+	if stub.deliverCalls != 0 {
+		t.Fatalf("video fan-out must not auto-deliver, deliverCalls=%d", stub.deliverCalls)
+	}
 }
 
 func TestHandleMessageSendAudioNotifiesReceiver(t *testing.T) {
@@ -588,7 +592,9 @@ func TestHandleMessageSendAudioNotifiesReceiver(t *testing.T) {
 	if int(data["duration_seconds"].(float64)) != 18 {
 		t.Fatalf("duration=%v", data["duration_seconds"])
 	}
-	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageDelivered)
+	if stub.deliverCalls != 0 {
+		t.Fatalf("audio fan-out must not auto-deliver, deliverCalls=%d", stub.deliverCalls)
+	}
 }
 
 func TestHandleMessageSendValidationError(t *testing.T) {

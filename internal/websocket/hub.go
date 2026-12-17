@@ -25,8 +25,8 @@ type MessagePushNotifier interface {
 }
 
 // TrayMessagePushNotifier pushes a tray notification while the user already got
-// the message over WebSocket (minimized / other screen). Must NOT treat this as
-// a new delivery-ack path (ticks already updated via WS).
+// message.new over WebSocket (minimized / other screen / inbox). Grey ticks still
+// come only from JPush 送达 or client delivery ACK — not from WS enqueue.
 type TrayMessagePushNotifier interface {
 	MessagePushNotifier
 	PushNewMessageTray(recipientID bson.ObjectID, msg *service.MessageResponse)
@@ -260,14 +260,12 @@ func (h *Hub) ReplaceUserSessions(userID bson.ObjectID, payload []byte) int {
 }
 
 // ShouldPushMessage reports whether a chat message should also be sent via JPush
-// after WebSocket delivery already succeeded.
+// after WebSocket fan-out (or when deciding tray vs silent).
 //
 // WhatsApp-like rules:
-//   - no local sockets → push (caller uses offline path instead; still true)
-//   - any device viewing this conversation → no push
-//   - any device explicitly backgrounded → push
-//   - any device foreground on a *different* reported chat → push
-//   - otherwise (foreground, no chat reported) → no push (WS is enough; avoids dupes)
+//   - no local sockets → push
+//   - any device freshly viewing THIS conversation → no push
+//   - otherwise (inbox, other chat, background, stale/zombie socket) → push
 func (h *Hub) ShouldPushMessage(userID bson.ObjectID, conversationID string) bool {
 	if h == nil {
 		return true
@@ -276,21 +274,12 @@ func (h *Hub) ShouldPushMessage(userID bson.ObjectID, conversationID string) boo
 	if len(clients) == 0 {
 		return true
 	}
-	needPush := false
 	for _, client := range clients {
 		if client.IsViewingConversation(conversationID) {
 			return false
 		}
-		if client.IsBackground() {
-			needPush = true
-			continue
-		}
-		// Foreground on another explicitly reported conversation.
-		if active := client.ActiveConversationID(); active != "" && active != conversationID {
-			needPush = true
-		}
 	}
-	return needPush
+	return true
 }
 
 // SendMessageNewToUser delivers a message.new payload to the user's local

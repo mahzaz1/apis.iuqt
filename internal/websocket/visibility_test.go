@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"testing"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -21,14 +22,15 @@ func TestShouldPushMessageVisibility(t *testing.T) {
 	client := &Client{
 		ID: "c1", UserID: userID, hub: hub,
 		send: make(chan []byte, 2), done: make(chan struct{}),
-		recentNew: map[string]struct{}{},
-		appState:  appStateForeground,
+		recentNew:        map[string]struct{}{},
+		appState:         appStateForeground,
+		lastVisibilityAt: time.Now().UTC(),
 	}
 	hub.Register(client)
 
-	// Open app, no chat reported → WS already delivered; do not also tray-push.
-	if hub.ShouldPushMessage(userID, convA) {
-		t.Fatal("foreground without active chat → should NOT push (avoid duplicates)")
+	// Open app, inbox (no chat reported) → WhatsApp still shows a notification.
+	if !hub.ShouldPushMessage(userID, convA) {
+		t.Fatal("foreground without active chat → should push")
 	}
 
 	client.SetVisibility(appStateForeground, convA, false)
@@ -42,6 +44,16 @@ func TestShouldPushMessageVisibility(t *testing.T) {
 	client.SetVisibility(appStateBackground, "", false)
 	if !hub.ShouldPushMessage(userID, convA) {
 		t.Fatal("background → should push")
+	}
+
+	// Stale visibility (zombie after kill) must not suppress push forever.
+	client.visMu.Lock()
+	client.appState = appStateForeground
+	client.activeConversationID = convA
+	client.lastVisibilityAt = time.Now().UTC().Add(-visibilityFreshFor - time.Second)
+	client.visMu.Unlock()
+	if !hub.ShouldPushMessage(userID, convA) {
+		t.Fatal("stale viewing report → should push")
 	}
 }
 

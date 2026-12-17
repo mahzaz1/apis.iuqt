@@ -58,9 +58,11 @@ func (h *Handler) PushNewMessage(recipientID bson.ObjectID, msg *service.Message
 	h.pushChatMessage(recipientID, msg, true)
 }
 
-// PushNewMessageTray implements TrayMessagePushNotifier (WS already marked delivered).
+// PushNewMessageTray implements TrayMessagePushNotifier when WS already got
+// message.new but the user is not viewing that chat (minimized / inbox / other chat).
+// Still tracks JPush 送达 so grey ticks advance without opening the app.
 func (h *Handler) PushNewMessageTray(recipientID bson.ObjectID, msg *service.MessageResponse) {
-	h.pushChatMessage(recipientID, msg, false)
+	h.pushChatMessage(recipientID, msg, true)
 }
 
 func (h *Handler) pushChatMessage(recipientID bson.ObjectID, msg *service.MessageResponse, trackDelivery bool) {
@@ -1144,10 +1146,7 @@ func (h *Handler) notifyOutgoingMessage(msg *service.MessageResponse) {
 				h.PushNewMessage(receiverID, msg)
 				return
 			}
-			receipt, err := h.service.MarkMessageDelivered(rContextBackground(), msg.ID)
-			if err == nil && receipt != nil && receipt.Changed {
-				h.notifySingleDelivered(receipt)
-			}
+			// Do not mark delivered on WS enqueue — client ACK / JPush 送达 only.
 			if h.hub.ShouldPushMessage(receiverID, msg.ConversationID) {
 				h.PushNewMessageTray(receiverID, msg)
 			}
@@ -1179,10 +1178,6 @@ func (h *Handler) notifyOutgoingMessage(msg *service.MessageResponse) {
 		if h.hub.SendMessageNewToUser(recipientID, msg.ID, payload) == 0 {
 			h.PushNewMessage(recipientID, msg)
 			continue
-		}
-		receipt, err := h.service.MarkGroupMessageDelivered(rContextBackground(), msg.ID, recipientID)
-		if err == nil && receipt != nil && receipt.Changed {
-			h.notifySingleDelivered(receipt)
 		}
 		if h.hub.ShouldPushMessage(recipientID, msg.ConversationID) {
 			h.PushNewMessageTray(recipientID, msg)

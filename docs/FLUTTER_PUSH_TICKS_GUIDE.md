@@ -19,9 +19,9 @@
 
 ┌─────────────────────────────────────────────────────────────────┐
 │  HOW GREY TICKS GET SET (any ONE is enough; all are idempotent) │
-│  A) Live WebSocket: server delivered message.new to a socket    │
-│  B) JPush device 送达 confirmed (app killed; server-side)       │
-│  C) Flutter calls delivery ACK after sync / cold start          │
+│  A) JPush device 送达 confirmed (killed / offline; server-side) │
+│  B) Flutter delivery ACK (live message.new / sync / cold start) │
+│  NEVER: “WS enqueued message.new” alone                         │
 │  NEVER: “JPush HTTP accepted the push” alone                    │
 └─────────────────────────────────────────────────────────────────┘
 
@@ -113,9 +113,10 @@ Clear chat without changing app state:
 |-------------|----------------------------|
 | Foreground + viewing **this** conversation | **No** push |
 | Foreground + viewing **another** conversation | **Yes** push |
-| Foreground + no conversation reported | **No** push (WS only — avoids duplicates) |
-| Background | **Yes** push |
+| Foreground + no conversation reported (inbox) | **Yes** push |
+| Background / minimized | **Yes** push |
 | No WebSocket (killed) | Push via offline path |
+| Stale visibility (zombie socket after kill) | **Yes** push |
 
 **Implement visibility early** (right after WS connect + on every lifecycle / route change).
 
@@ -224,7 +225,7 @@ You must ACK when your device **has the message content** and the server might n
 | Cold start after kill | After history sync, ACK all newly fetched messages where you are recipient and status is still `sent` (or you had not acked) |
 | Reconnect after offline | Same after `direction=after` sync |
 | Opened from notification | Sync that `conversation_id`, then ACK those message ids |
-| Live `message.new` while app open | **Usually optional** (server already marks delivered on WS enqueue). Still safe to ACK (idempotent). Recommended if you want belt-and-suspenders. |
+| Live `message.new` while app open | **Required for grey ticks** while in-chat (no tray / no 送达). Server does **not** mark delivered on WS enqueue alone. |
 
 ### HTTP
 
@@ -403,7 +404,7 @@ Parse `extras` whether map or JSON string (Android often stringifies).
 |------|---------|
 | On minimize | Send `client.visibility` `{ "app_state":"background" }` |
 | Expect | System tray push **and/or** WS if socket still alive |
-| Ticks for A | Server marks delivered via WS if socket got it; else via 送达 / your later ACK |
+| Ticks for A | Grey via JPush 送达 and/or your delivery ACK (not via WS enqueue alone) |
 | On resume | `foreground` + current chat; sync; ACK any gaps; read if chat open |
 | Dedupe | Same `message_id` from WS + push → one UI update |
 

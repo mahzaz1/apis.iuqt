@@ -654,6 +654,27 @@ type MarkDeliveredInput struct {
 	MessageIDs     []string
 }
 
+// LookupReceiptStatusInput is the sender reconnect reconciliation request (B5).
+type LookupReceiptStatusInput struct {
+	SenderID       bson.ObjectID
+	ConversationID string
+	MessageIDs     []string
+}
+
+// OutgoingReceiptStatus is authoritative status for one outgoing message.
+type OutgoingReceiptStatus struct {
+	MessageID   string     `json:"message_id"`
+	Status      string     `json:"status"`
+	DeliveredAt *time.Time `json:"delivered_at,omitempty"`
+	ReadAt      *time.Time `json:"read_at,omitempty"`
+}
+
+// ReceiptStatusResponse is returned by batched outgoing receipt lookup.
+type ReceiptStatusResponse struct {
+	ConversationID string                   `json:"conversation_id"`
+	Items          []OutgoingReceiptStatus  `json:"items"`
+}
+
 // DeliveredBatchReceipt is returned after a client delivery ack (HTTP/WS).
 // MessageIDs lists only messages that transitioned sent → delivered.
 type DeliveredBatchReceipt struct {
@@ -1044,6 +1065,92 @@ func (s *Service) MarkMessagesDelivered(ctx context.Context, in MarkDeliveredInp
 			UserID:         updated.ReceiverID.Hex(),
 			SenderID:       updated.SenderID.Hex(),
 			Changed:        true,
+		})
+	}
+	return out, nil
+}
+
+// LookupOutgoingReceiptStatus returns authoritative delivery/read state for the
+// caller's own outgoing messages. Used on sender reconnect when live receipt
+// events were missed (B5). Missing or non-owned IDs are omitted, not errors.
+func (s *Service) LookupOutgoingReceiptStatus(ctx context.Context, in LookupReceiptStatusInput) (*ReceiptStatusResponse, error) {
+	conversationID, err := parseObjectID(in.ConversationID, "conversation_id")
+	if err != nil {
+		return nil, err
+	}
+	if len(in.MessageIDs) == 0 {
+		return nil, fmt.Errorf("%w: message_ids is required", ErrInvalidInput)
+	}
+	if len(in.MessageIDs) > maxReadMessageIDs {
+		return nil, fmt.Errorf("%w: message_ids must contain at most %d items", ErrInvalidInput, maxReadMessageIDs)
+	}
+	messageIDs, err := parseUniqueObjectIDs(in.MessageIDs, "message_ids")
+	if err != nil {
+		return nil, err
+	}
+
+	conv, err := s.chat.FindConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv, err = s.authorizeConversationAccess(ctx, conv, in.SenderID); err != nil {
+		return nil, err
+	}
+
+	messages, err := s.chat.FindMessagesByIDs(ctx, messageIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	out := &ReceiptStatusResponse{
+		ConversationID: conversationID.Hex(),
+		Items:          make([]OutgoingReceiptStatus, 0, len(messages)),
+	}
+
+	outgoing := make([]model.Message, 0, len(messages))
+	outgoingIDs := make([]bson.ObjectID, 0, len(messages))
+	for _, msg := range messages {
+		if msg.ConversationID != conversationID {
+			continue
+		}
+		if msg.SenderID != in.SenderID {
+			continue
+		}
+		outgoing = append(outgoing, msg)
+		outgoingIDs = append(outgoingIDs, msg.ID)
+	}
+	if len(outgoing) == 0 {
+		return out, nil
+	}
+
+	if conv.Type == model.ConversationTypeGroup {
+		aggregates, err := s.chat.AggregateOutgoingGroupStatuses(ctx, outgoingIDs)
+		if err != nil {
+			return nil, err
+		}
+		for _, msg := range outgoing {
+			status := model.MessageStatusSent
+			if st, ok := aggregates[msg.ID.Hex()]; ok && st != "" {
+				status = st
+			}
+			out.Items = append(out.Items, OutgoingReceiptStatus{
+				MessageID: msg.ID.Hex(),
+				Status:    status,
+			})
+		}
+		return out, nil
+	}
+
+	for _, msg := range outgoing {
+		status := msg.Status
+		if status == "" {
+			status = model.MessageStatusSent
+		}
+		out.Items = append(out.Items, OutgoingReceiptStatus{
+			MessageID:   msg.ID.Hex(),
+			Status:      status,
+			DeliveredAt: msg.DeliveredAt,
+			ReadAt:      msg.ReadAt,
 		})
 	}
 	return out, nil
@@ -1892,6 +1999,8 @@ type HistoryMessageItem struct {
 	ReplyTo          *MessageReplyPreview `json:"reply_to,omitempty"`
 	SharedContact    *SharedContactView   `json:"shared_contact,omitempty"`
 	Status           string               `json:"status"`
+	DeliveredAt      *time.Time           `json:"delivered_at,omitempty"`
+	ReadAt           *time.Time           `json:"read_at,omitempty"`
 	// Deleted is true when the sender removed this message for everyone.
 	Deleted bool `json:"deleted"`
 	// Edited is true when the sender changed the text content after send.
@@ -3054,6 +3163,10 @@ func buildMessageHistoryBeforePage(rows []model.Message, limit int64) *MessageHi
 }
 
 func toHistoryMessageItem(msg model.Message) HistoryMessageItem {
+	status := msg.Status
+	if status == "" {
+		status = model.MessageStatusSent
+	}
 	item := HistoryMessageItem{
 		MessageID:        msg.ID.Hex(),
 		ConversationID:   msg.ConversationID.Hex(),
@@ -3064,7 +3177,9 @@ func toHistoryMessageItem(msg model.Message) HistoryMessageItem {
 		DurationSeconds:  cloneIntPtr(msg.DurationSeconds),
 		ReplyToMessageID: mediaIDString(msg.ReplyToMessageID),
 		SharedContact:    toSharedContactView(msg.SharedContact),
-		Status:           msg.Status,
+		Status:           status,
+		DeliveredAt:      msg.DeliveredAt,
+		ReadAt:           msg.ReadAt,
 		CreatedAt:        msg.CreatedAt,
 		Cursor:           encodeMessageCursor(msg.CreatedAt, msg.ID),
 	}

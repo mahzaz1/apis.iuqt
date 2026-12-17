@@ -14,6 +14,45 @@ func TestExtractCallbackIDs(t *testing.T) {
 	}
 }
 
+func TestParseCallbackEvidenceExactFields(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{
+		"msg_id": 18103789940771480,
+		"type": 1,
+		"status": 0,
+		"registration_id": "rid-1",
+		"params": {
+			"message_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+			"user_id": "bbbbbbbbbbbbbbbbbbbbbbbb",
+			"type": "new_message"
+		}
+	}`)
+	ev := parseCallbackEvidence(raw)
+	if ev.MessageID != "aaaaaaaaaaaaaaaaaaaaaaaa" || ev.UserID != "bbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("ids=%q/%q", ev.MessageID, ev.UserID)
+	}
+	if ev.JPushMsgID != "18103789940771480" {
+		t.Fatalf("msg_id=%q", ev.JPushMsgID)
+	}
+	if ev.CallbackType != 1 || ev.Status == nil || *ev.Status != 0 {
+		t.Fatalf("type=%d status=%v", ev.CallbackType, ev.Status)
+	}
+	if len(ev.RegistrationIDs) != 1 || ev.RegistrationIDs[0] != "rid-1" {
+		t.Fatalf("rids=%v", ev.RegistrationIDs)
+	}
+	if !ev.looksDelivered() {
+		t.Fatal("expected delivered hint")
+	}
+}
+
+func TestParseCallbackEvidenceRegistrationIDsArray(t *testing.T) {
+	t.Parallel()
+	ev := parseCallbackEvidence([]byte(`{"msg_id":"42","registration_ids":["a","b"],"params":{"message_id":"m"}}`))
+	if ev.JPushMsgID != "42" || len(ev.RegistrationIDs) != 2 {
+		t.Fatalf("got jp=%q rids=%v", ev.JPushMsgID, ev.RegistrationIDs)
+	}
+}
+
 func TestQueryRegistrationDeliveryHelpers(t *testing.T) {
 	t.Parallel()
 	if jpushMsgIDString(float64(42)) != "42" {

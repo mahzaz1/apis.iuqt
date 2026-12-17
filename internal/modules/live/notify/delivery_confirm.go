@@ -35,9 +35,19 @@ type DeliveryStatusQuerier interface {
 	QueryRegistrationDelivery(ctx context.Context, msgID string, registrationIDs []string) (bool, error)
 }
 
+// PendingDeliveryRepository persists offline push attempts awaiting 送达.
+type PendingDeliveryRepository interface {
+	Insert(ctx context.Context, row PendingDelivery) error
+	ListDue(ctx context.Context, limit int64) ([]PendingDelivery, error)
+	MarkChecked(ctx context.Context, id bson.ObjectID, nextDelay time.Duration) error
+	Delete(ctx context.Context, id bson.ObjectID) error
+	FindByMessage(ctx context.Context, messageID, recipientID bson.ObjectID) (*PendingDelivery, error)
+	FindByJPushMsgID(ctx context.Context, jpushMsgID string, recipientID bson.ObjectID) (*PendingDelivery, error)
+}
+
 // DeliveryTracker records offline pushes and confirms device 送达.
 type DeliveryTracker struct {
-	Store    *PendingDeliveryStore
+	Store    PendingDeliveryRepository
 	Status   DeliveryStatusQuerier
 	Marker   MessageDeliveryMarker
 	Notifier DeliveryNotifier
@@ -89,30 +99,105 @@ type ConversationMessageRef struct {
 	Group          bool
 }
 
-// ConfirmByCallback marks delivered when JPush 送达 callback fires.
-// Requires a matched pending provider attempt (B4) — never trusts chat IDs alone.
-func (t *DeliveryTracker) ConfirmByCallback(ctx context.Context, messageID, recipientID, jpushMsgID string) {
+// ConfirmByCallback marks delivered when a JPush 送达 callback is exactly correlated
+// to a pending provider attempt (B4). Never trusts chat IDs alone. When the webhook
+// lacks per-device RID evidence, falls back to an authenticated status report lookup.
+func (t *DeliveryTracker) ConfirmByCallback(ctx context.Context, ev CallbackEvidence) {
 	if t == nil || t.Marker == nil || t.Store == nil {
 		return
 	}
-	mid, err := bson.ObjectIDFromHex(strings.TrimSpace(messageID))
-	if err != nil {
-		return
-	}
-	var rid bson.ObjectID
-	if strings.TrimSpace(recipientID) != "" {
-		rid, _ = bson.ObjectIDFromHex(strings.TrimSpace(recipientID))
-	}
-	row, _ := t.Store.FindByMessage(ctx, mid, rid)
+	row := t.resolvePendingForCallback(ctx, ev)
 	if row == nil {
-		log.Printf("jpush callback ignored: no pending attempt message=%s recipient=%s", mid.Hex(), recipientID)
+		log.Printf("jpush callback ignored: no pending attempt message=%s recipient=%s msg_id=%s",
+			strings.TrimSpace(ev.MessageID), strings.TrimSpace(ev.UserID), strings.TrimSpace(ev.JPushMsgID))
 		return
 	}
-	if jp := strings.TrimSpace(jpushMsgID); jp != "" && row.JPushMsgID != "" && jp != row.JPushMsgID {
+	if jp := strings.TrimSpace(ev.JPushMsgID); jp != "" && row.JPushMsgID != "" && jp != row.JPushMsgID {
 		log.Printf("jpush callback ignored: msg_id mismatch pending=%s got=%s", row.JPushMsgID, jp)
 		return
 	}
+	if ev.Status != nil && *ev.Status != jpushDeliveredCode {
+		log.Printf("jpush callback ignored: non-delivered status=%d msg_id=%s", *ev.Status, row.JPushMsgID)
+		return
+	}
+	if len(ev.RegistrationIDs) > 0 && !registrationOverlap(ev.RegistrationIDs, row.RegistrationIDs) {
+		log.Printf("jpush callback ignored: registration_id mismatch msg_id=%s", row.JPushMsgID)
+		return
+	}
+
+	strongDevice := len(ev.RegistrationIDs) > 0 && registrationOverlap(ev.RegistrationIDs, row.RegistrationIDs)
+	deliveredHint := ev.looksDelivered()
+	if strongDevice && (deliveredHint || ev.Status == nil) {
+		t.applyPending(ctx, *row)
+		return
+	}
+	if !strongDevice && deliveredHint && strings.TrimSpace(ev.JPushMsgID) != "" &&
+		strings.TrimSpace(ev.JPushMsgID) == row.JPushMsgID {
+		// VIP 送达 callback correlated by exact provider msg_id + pending attempt.
+		t.applyPending(ctx, *row)
+		return
+	}
+
+	// Insufficient per-device evidence — authenticate via report API instead of trusting extras.
+	if t.Status == nil {
+		log.Printf("jpush callback deferred: no status querier msg_id=%s", row.JPushMsgID)
+		return
+	}
+	ok, err := t.Status.QueryRegistrationDelivery(ctx, row.JPushMsgID, row.RegistrationIDs)
+	if err != nil {
+		log.Printf("jpush callback report lookup error msg_id=%s: %v", row.JPushMsgID, err)
+		return
+	}
+	if !ok {
+		log.Printf("jpush callback ignored: report not delivered msg_id=%s", row.JPushMsgID)
+		return
+	}
 	t.applyPending(ctx, *row)
+}
+
+func (t *DeliveryTracker) resolvePendingForCallback(ctx context.Context, ev CallbackEvidence) *PendingDelivery {
+	var recipientID bson.ObjectID
+	if strings.TrimSpace(ev.UserID) != "" {
+		recipientID, _ = bson.ObjectIDFromHex(strings.TrimSpace(ev.UserID))
+	}
+	if jp := strings.TrimSpace(ev.JPushMsgID); jp != "" {
+		if row, _ := t.Store.FindByJPushMsgID(ctx, jp, recipientID); row != nil {
+			return row
+		}
+	}
+	mid, err := bson.ObjectIDFromHex(strings.TrimSpace(ev.MessageID))
+	if err != nil {
+		return nil
+	}
+	row, _ := t.Store.FindByMessage(ctx, mid, recipientID)
+	return row
+}
+
+func (ev CallbackEvidence) looksDelivered() bool {
+	if ev.Status != nil && *ev.Status == jpushDeliveredCode {
+		return true
+	}
+	// JPush push callback type 1 = 送达回执.
+	return ev.CallbackType == 1
+}
+
+func registrationOverlap(callbackRIDs, pendingRIDs []string) bool {
+	if len(callbackRIDs) == 0 || len(pendingRIDs) == 0 {
+		return false
+	}
+	wanted := make(map[string]struct{}, len(pendingRIDs))
+	for _, id := range pendingRIDs {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			wanted[id] = struct{}{}
+		}
+	}
+	for _, id := range callbackRIDs {
+		if _, ok := wanted[strings.TrimSpace(id)]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *DeliveryTracker) applyPending(ctx context.Context, row PendingDelivery) {
@@ -130,7 +215,9 @@ func (t *DeliveryTracker) applyPending(ctx context.Context, row PendingDelivery)
 	if n != nil && n.Changed && t.Notifier != nil {
 		t.Notifier.NotifyMessageDelivered(*n)
 	}
-	_ = t.Store.Delete(ctx, row.ID)
+	if t.Store != nil {
+		_ = t.Store.Delete(ctx, row.ID)
+	}
 	if t.Fallback != nil {
 		t.Fallback.Cancel(row.MessageID, row.RecipientID)
 	}

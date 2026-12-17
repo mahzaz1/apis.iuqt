@@ -144,6 +144,10 @@ type markDeliveredBody struct {
 	MessageIDs []string `json:"message_ids"`
 }
 
+type receiptStatusBody struct {
+	MessageIDs []string `json:"message_ids"`
+}
+
 type deleteMessagesBody struct {
 	MessageIDs  []string `json:"message_ids"`
 	ForEveryone bool     `json:"for_everyone"`
@@ -217,6 +221,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMessage)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/media", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.SendMediaMessage)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/delivered", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.MarkDelivered)))
+	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/receipt-status", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.LookupReceiptStatus)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/read", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.MarkRead)))
 	mux.Handle("POST /api/v1/chat/conversations/{conversation_id}/messages/delete", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.DeleteMessages)))
 	mux.Handle("POST /api/v1/chat/messages/forward", middleware.RequireAccess(h.tokens, http.HandlerFunc(h.ForwardMessages)))
@@ -574,6 +579,32 @@ func (h *Handler) MarkDelivered(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.notifyDeliveredBatch(result)
+	utils.JSON(w, http.StatusOK, result)
+}
+
+// LookupReceiptStatus returns authoritative outgoing receipt status for reconnect recovery.
+func (h *Handler) LookupReceiptStatus(w http.ResponseWriter, r *http.Request) {
+	senderID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		utils.Error(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req receiptStatusBody
+	if err := decodeJSON(r, &req); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	result, err := h.service.LookupOutgoingReceiptStatus(r.Context(), service.LookupReceiptStatusInput{
+		SenderID:       senderID,
+		ConversationID: r.PathValue("conversation_id"),
+		MessageIDs:     req.MessageIDs,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
 	utils.JSON(w, http.StatusOK, result)
 }
 

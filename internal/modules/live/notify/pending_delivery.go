@@ -3,6 +3,7 @@ package notify
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -150,6 +151,30 @@ func (s *PendingDeliveryStore) FindByMessage(ctx context.Context, messageID, rec
 		return nil, nil
 	}
 	filter := bson.M{"message_id": messageID}
+	if !recipientID.IsZero() {
+		filter["recipient_id"] = recipientID
+	}
+	var row PendingDelivery
+	err := s.col.FindOne(ctx, filter).Decode(&row)
+	if err == mongo.ErrNoDocuments {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
+// FindByJPushMsgID finds a pending row by provider msg_id (exact callback/report path).
+func (s *PendingDeliveryStore) FindByJPushMsgID(ctx context.Context, jpushMsgID string, recipientID bson.ObjectID) (*PendingDelivery, error) {
+	if s == nil || s.col == nil {
+		return nil, nil
+	}
+	jpushMsgID = strings.TrimSpace(jpushMsgID)
+	if jpushMsgID == "" {
+		return nil, nil
+	}
+	filter := bson.M{"jpush_msg_id": jpushMsgID}
 	if !recipientID.IsZero() {
 		filter["recipient_id"] = recipientID
 	}

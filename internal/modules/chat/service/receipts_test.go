@@ -74,6 +74,29 @@ func TestMarkMessagesDeliveredRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestLookupOutgoingReceiptStatusRejectsInvalidInput(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{}
+	_, err := svc.LookupOutgoingReceiptStatus(t.Context(), LookupReceiptStatusInput{
+		SenderID:       bson.NewObjectID(),
+		ConversationID: "bad",
+		MessageIDs:     []string{bson.NewObjectID().Hex()},
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for conversation id, got %v", err)
+	}
+
+	_, err = svc.LookupOutgoingReceiptStatus(t.Context(), LookupReceiptStatusInput{
+		SenderID:       bson.NewObjectID(),
+		ConversationID: bson.NewObjectID().Hex(),
+		MessageIDs:     nil,
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for empty message_ids, got %v", err)
+	}
+}
+
 func TestAuthorizeConversationAccessForReceipts(t *testing.T) {
 	t.Parallel()
 

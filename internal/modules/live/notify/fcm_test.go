@@ -112,7 +112,7 @@ func TestFirebasePushSendToUsers(t *testing.T) {
     }
 }
 
-func TestFirebasePushNewMessageAndroidIsDataOnly(t *testing.T) {
+func TestFirebasePushNewMessageAndroidShowsAlert(t *testing.T) {
     uid := bson.NewObjectID()
     tokens := &memTokens{tokens: []deviceToken{{UserID: uid, Token: "tok", Platform: "android"}}}
     messenger := &mockMessenger{}
@@ -124,14 +124,17 @@ func TestFirebasePushNewMessageAndroidIsDataOnly(t *testing.T) {
         t.Fatalf("expected 1 message")
     }
     msg := messenger.messages[0]
-    if msg.Notification != nil {
-        t.Fatalf("android new_message must be data-only, got notification %#v", msg.Notification)
+    if msg.Notification == nil || msg.Notification.Title != "Bob" || msg.Notification.Body != "hi" {
+        t.Fatalf("android new_message must include a notification, got %#v", msg.Notification)
     }
-    if msg.Android == nil || msg.Android.Priority != "high" || msg.Android.Notification != nil {
-        t.Fatalf("expected high-priority data-only android config, got %#v", msg.Android)
+    if msg.Android == nil || msg.Android.Priority != "high" || msg.Android.Notification == nil {
+        t.Fatalf("expected high-priority android notification, got %#v", msg.Android)
     }
-    if msg.Android.CollapseKey != "chat:c1" {
-        t.Fatalf("android CollapseKey=%q want chat:c1", msg.Android.CollapseKey)
+    if msg.Android.Notification.ChannelID != androidChannelMessages {
+        t.Fatalf("channel=%q", msg.Android.Notification.ChannelID)
+    }
+    if msg.Android.CollapseKey != "chat:c1" || msg.Android.Notification.Tag != "chat:c1" {
+        t.Fatalf("collapse=%q tag=%q", msg.Android.CollapseKey, msg.Android.Notification.Tag)
     }
     if msg.Data["ack_required"] != "true" || msg.Data["title"] != "Bob" || msg.Data["body"] != "hi" {
         t.Fatalf("unexpected data %#v", msg.Data)

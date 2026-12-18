@@ -32,14 +32,11 @@ type fcmMessenger interface {
 // FirebasePush sends FCM via the Firebase Admin SDK.
 // Successful FCM send never upgrades chat delivery ticks — only authenticated client ACK does.
 //
-// new_message strategy:
-//   - Android: data-only + high priority. A notification block is drawn by the
-//     system and Android does not start the app, so a killed process could
-//     never POST /delivered. The data message starts the background isolate,
-//     which shows the iuqt_messages alert and acknowledges delivery. FCM
-//     accepting the send is not device delivery and must not change ticks.
-//   - iOS: notification + data so APNs can show the tray when killed.
-// Calls and social keep notification + data on both platforms.
+// new_message uses the same notification-plus-data shape as calls and social.
+// Android draws that alert when the app is minimized or closed. A data-only
+// chat push is dropped on this device, so the tray stays empty and the app
+// never runs to acknowledge delivery. FCM accepting the send is not device
+// delivery and must not change ticks.
 type FirebasePush struct {
     client    fcmMessenger
     tokens    DeviceTokenSource
@@ -237,23 +234,10 @@ func buildFCMMessage(item deviceToken, payload PushPayload, data map[string]stri
     msgData := copyStringMap(data)
 
     msg := &messaging.Message{
-        Token: item.Token,
-        Data:  msgData,
+        Token:        item.Token,
+        Data:         msgData,
+        Notification: &messaging.Notification{Title: title, Body: body},
     }
-
-    // Android chat must stay data-only so a killed app is started and can ACK.
-    // Calls and social keep the notification block below.
-    if payload.Type == TypeNewMessage && strings.EqualFold(strings.TrimSpace(item.Platform), "android") {
-        ttl := 24 * time.Hour
-        msg.Android = &messaging.AndroidConfig{
-            Priority:    "high",
-            TTL:         &ttl,
-            CollapseKey: collapseTag(payload),
-        }
-        return msg
-    }
-
-    msg.Notification = &messaging.Notification{Title: title, Body: body}
     msg.Android = buildAndroidNotificationConfig(payload, title, body)
     msg.APNS = buildAPNSAlertConfig(payload, title, body)
     return msg

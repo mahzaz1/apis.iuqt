@@ -6,7 +6,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// DeviceToken stores a JPush registration ID for a user device.
+// DeviceToken stores a push registration token for a user device.
 type DeviceToken struct {
 	ID        bson.ObjectID `bson:"_id,omitempty" json:"id"`
 	UserID    bson.ObjectID `bson:"user_id" json:"user_id"`

@@ -11,7 +11,7 @@ type HubBridge struct {
 	Hub *appws.Hub
 }
 
-// NotifyUsers encodes an envelope and delivers it to each user's local connections.
+// NotifyUsers encodes an envelope and delivers it across API replicas (Redis fan-out).
 func (b HubBridge) NotifyUsers(userIDs []bson.ObjectID, eventType string, data any) {
 	if b.Hub == nil || len(userIDs) == 0 || eventType == "" {
 		return

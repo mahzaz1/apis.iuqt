@@ -45,7 +45,7 @@ const (
 
 	// visibilityFreshFor is how long a client.visibility report stays trusted for
 	// suppressing tray pushes. After a force-kill the socket can linger as a
-	// zombie; stale "viewing chat" must not block JPush forever.
+	// zombie; stale "viewing chat" must not block tray push forever.
 	visibilityFreshFor = 30 * time.Second
 )
 
@@ -501,20 +501,12 @@ func (c *Client) dispatchPrivateMessageNew(msg *service.MessageResponse) {
 		return
 	}
 
-	// WhatsApp-like ticks: WS enqueue alone must NOT mark delivered (zombie sockets
-	// would fake grey ticks). Grey = client ACK or JPush device 送达 only.
-	deliveredCount := c.hub.SendMessageNewToUser(receiverID, msg.ID, payload)
-	if deliveredCount == 0 {
-		c.pushNewMessage(receiverID, msg)
-		return
-	}
-	// Live socket got message.new; still tray-push unless user is viewing this chat.
+	// Cross-replica WS fan-out. Ticks: enqueue must NOT mark delivered — client ACK only.
+	_ = c.hub.SendMessageNewToUser(receiverID, msg.ID, payload)
+	// Tray FCM when not viewing (any replica). Online-elsewhere is WS, not "offline".
 	if c.hub != nil && c.hub.ShouldPushMessage(receiverID, msg.ConversationID) {
-		c.pushNewMessageTray(receiverID, msg)
-		return
+		c.pushNewMessage(receiverID, msg)
 	}
-	// Viewing this chat: schedule delayed fallback if ACK never arrives (B3).
-	c.schedulePushFallback(receiverID, msg)
 }
 
 func (c *Client) dispatchGroupMessageNew(msg *service.MessageResponse) {
@@ -539,27 +531,10 @@ func (c *Client) dispatchGroupMessageNew(msg *service.MessageResponse) {
 		if err != nil {
 			continue
 		}
-		deliveredCount := c.hub.SendMessageNewToUser(recipientID, msg.ID, payload)
-		if deliveredCount == 0 {
-			c.pushNewMessage(recipientID, msg)
-			continue
-		}
+		_ = c.hub.SendMessageNewToUser(recipientID, msg.ID, payload)
 		if c.hub != nil && c.hub.ShouldPushMessage(recipientID, msg.ConversationID) {
-			c.pushNewMessageTray(recipientID, msg)
-			continue
+			c.pushNewMessage(recipientID, msg)
 		}
-		c.schedulePushFallback(recipientID, msg)
-	}
-}
-
-func (c *Client) schedulePushFallback(recipientID bson.ObjectID, msg *service.MessageResponse) {
-	if c == nil || c.hub == nil || msg == nil || recipientID.IsZero() {
-		return
-	}
-	if sched, ok := c.hub.messagePush.(interface {
-		SchedulePushFallback(recipientID bson.ObjectID, msg *service.MessageResponse)
-	}); ok {
-		sched.SchedulePushFallback(recipientID, msg)
 	}
 }
 
@@ -579,6 +554,15 @@ func (c *Client) pushNewMessageTray(recipientID bson.ObjectID, msg *service.Mess
 		return
 	}
 	c.hub.messagePush.PushNewMessage(recipientID, msg)
+}
+
+func (c *Client) cancelConversationPush(conversationID string) {
+	if c == nil || c.hub == nil || c.hub.messagePush == nil || conversationID == "" {
+		return
+	}
+	if r, ok := c.hub.messagePush.(ConversationPushReconciler); ok {
+		r.CancelConversationNotifications(c.UserID, conversationID)
+	}
 }
 
 func (c *Client) emitDelivered(receipt *service.DeliveredReceipt) {
@@ -615,6 +599,16 @@ func (c *Client) handleClientVisibility(raw []byte) {
 		return
 	}
 	c.SetVisibility(data.AppState, data.ConversationID, data.ClearConversation)
+	if c.hub != nil {
+		c.hub.SyncViewing(c)
+	}
+	// Opening a conversation should clear pending tray jobs for that chat only.
+	if data.ConversationID != "" && !data.ClearConversation {
+		c.cancelConversationPush(data.ConversationID)
+		if c.hub != nil {
+			c.hub.NotifyNotificationClear(c.UserID, data.ConversationID, "opened", -1)
+		}
+	}
 }
 
 func (c *Client) handleMessageAckDelivered(raw []byte) {
@@ -657,8 +651,16 @@ func (c *Client) handleMessageRead(raw []byte) {
 		c.sendError(mapServiceErrorCode(err), err.Error())
 		return
 	}
+	c.cancelConversationPush(data.ConversationID)
+	unread := int64(-1)
+	if receipt != nil {
+		unread = receipt.UnreadCount
+	}
+	if c.hub != nil {
+		c.hub.NotifyNotificationClear(c.UserID, data.ConversationID, "read", unread)
+	}
 	if receipt == nil || len(receipt.MessageIDs) == 0 {
-		// Duplicate/already-read events are safe no-ops.
+		// Duplicate/already-read events are safe no-ops for message.read fan-out.
 		return
 	}
 

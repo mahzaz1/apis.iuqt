@@ -36,6 +36,7 @@ import (
 	"apis.iuqt/internal/modules/live/notify"
 	liverepo "apis.iuqt/internal/modules/live/repository"
 	liveservice "apis.iuqt/internal/modules/live/service"
+	opshandler "apis.iuqt/internal/modules/ops"
 	mediahandler "apis.iuqt/internal/modules/media/handler"
 	mediarepo "apis.iuqt/internal/modules/media/repository"
 	mediaservice "apis.iuqt/internal/modules/media/service"
@@ -94,19 +95,27 @@ func run() error {
 	}
 
 	var presenceTracker presence.Tracker = presence.Noop{}
-	redisClient, err := cache.Connect(connectCtx, cfg)
+	var viewingTracker presence.ViewingTracker = presence.NoopViewing{}
+	var redisClient *cache.Redis
+	redisClient, err = cache.Connect(connectCtx, cfg)
 	if err != nil {
-		// Presence is best-effort; local WebSocket delivery still works without Redis.
-		fmt.Printf("Redis unavailable (%v); using local-only presence\n", err)
+		if cfg.RedisRequired {
+			return fmt.Errorf("redis required (APP_ENV=%s): %w", cfg.AppEnv, err)
+		}
+		// Development may run without Redis (single-instance local only).
+		fmt.Printf("Redis unavailable (%v); using local-only presence/viewing/fanout\n", err)
+		redisClient = nil
 	} else {
 		defer func() {
 			if err := redisClient.Close(); err != nil {
 				fmt.Fprintf(os.Stderr, "redis close error: %v\n", err)
 			}
 		}()
-		presenceTracker = presence.New(redisClient.Client, presence.Config{TTL: cfg.PresenceTTL})
-		fmt.Printf("Redis connected (addr=%s instance=%s presence_ttl=%s heartbeat=%s)\n",
-			cfg.RedisAddr, cfg.ServerInstanceID, cfg.PresenceTTL, cfg.PresenceHeartbeat)
+		presenceSvc := presence.New(redisClient.Client, presence.Config{TTL: cfg.PresenceTTL})
+		presenceTracker = presenceSvc
+		viewingTracker = presenceSvc
+		fmt.Printf("Redis connected (addr=%s instance=%s presence_ttl=%s heartbeat=%s redis_required=%v)\n",
+			cfg.RedisAddr, cfg.ServerInstanceID, cfg.PresenceTTL, cfg.PresenceHeartbeat, cfg.RedisRequired)
 	}
 
 	repo := authrepo.New(mongoDB.Database)
@@ -135,11 +144,10 @@ func run() error {
 	if err := devicesRepo.EnsureIndexes(indexCtx); err != nil {
 		return fmt.Errorf("devices indexes: %w", err)
 	}
-	pendingPushStore := notify.NewPendingDeliveryStore(mongoDB.Database)
+	pendingPushStore := notify.NewMongoPendingStore(mongoDB.Database)
 	if err := pendingPushStore.EnsureIndexes(indexCtx); err != nil {
-		return fmt.Errorf("push delivery indexes: %w", err)
+		return fmt.Errorf("push notify pending indexes: %w", err)
 	}
-
 	otpProvider := otp.NewFixedProvider(cfg.DevPhoneOTP)
 	tokenManager := token.NewManager(token.Config{
 		AccessSecret:  cfg.JWTAccessSecret,
@@ -174,9 +182,16 @@ func run() error {
 	friendsHTTP := friendshandler.New(friendsSvc, tokenManager)
 	chatHub := appws.NewHubWithPresence(appws.HubOptions{
 		Presence:   presenceTracker,
+		Viewing:    viewingTracker,
 		InstanceID: cfg.ServerInstanceID,
 		Heartbeat:  cfg.PresenceHeartbeat,
 	})
+	if redisClient != nil && redisClient.Client != nil {
+		fanout := realtime.NewFanout(redisClient.Client, cfg.ServerInstanceID, chatHub)
+		chatHub.SetFanout(fanout)
+		fanout.StartSubscribe(ctx)
+		fmt.Println("realtime fanout: redis pub/sub enabled for cross-replica WS delivery")
+	}
 	onlineStatus := &appws.OnlineStatus{Hub: chatHub, Presence: presenceTracker}
 	localMediaStore, err := mediastorage.NewLocal(cfg.MediaUploadDir)
 	if err != nil {
@@ -225,37 +240,33 @@ func run() error {
 		fmt.Println("LiveKit not configured (set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET); call start will return 502")
 	}
 
-	pushSender, pushStatus, pushNote, pushErr := notify.NewPushSender(notify.JPushConfig{
-		AppKey:         cfg.JPushAppKey,
-		MasterSecret:   cfg.JPushMasterSecret,
-		APNsProduction: cfg.JPushAPNsProduction,
-		CallbackURL:    cfg.JPushCallbackURL,
-		Required:       cfg.JPushRequired,
+	pushSender, pushNote, pushErr := notify.NewPushSender(ctx, notify.FCMConfig{
+		CredentialsFile: cfg.FCMCredentialsFile,
+		ProjectID:       cfg.FCMProjectID,
+		Required:        cfg.FCMRequired,
 	}, notify.RepoTokenSource{Repo: devicesRepo})
-	fmt.Println(pushNote)
+	fmt.Printf("push: %s (APP_ENV=%s fcm_required=%v)\n", pushNote, cfg.AppEnv, cfg.FCMRequired)
 	if pushErr != nil {
 		return fmt.Errorf("push provider: %w", pushErr)
 	}
 	chatHTTP.SetPush(pushSender)
 	social.SetPush(pushSender)
 
-	deliveryTracker := &notify.DeliveryTracker{
-		Store:    pendingPushStore,
-		Status:   pushStatus,
-		Marker:   chatHTTP.DeliveryMarker(),
-		Notifier: chatHTTP,
-	}
-	pushFallback := &notify.PushFallbackScheduler{
-		Push:     pushSender,
-		Delivery: deliveryTracker,
-		Delay:    notify.DefaultPushFallbackDelay,
-	}
-	deliveryTracker.Fallback = pushFallback
-	chatHTTP.SetDeliveryTracker(deliveryTracker)
-	chatHTTP.SetPushFallback(pushFallback)
-	notify.StartDeliveryPoller(ctx, deliveryTracker, 15*time.Second)
-	if cfg.JPushCallbackURL != "" {
-		fmt.Printf("JPush delivery callback enabled (%s)\n", cfg.JPushCallbackURL)
+	chatNotifyQueue := notify.NewChatNotifyQueue(pendingPushStore, pushSender, chatSvc, chatHub, notify.ChatQueueConfig{
+		Debounce:     cfg.PushChatDebounce,
+		PollInterval: cfg.PushNotifyWorkerInterval,
+		MaxAttempts:  cfg.PushNotifyMaxAttempts,
+		WorkerID:     cfg.ServerInstanceID,
+	})
+	chatNotifyQueue.SetClearNotifier(chatHTTP)
+	chatHTTP.SetChatNotifyQueue(chatNotifyQueue)
+	go chatNotifyQueue.Start(ctx)
+	fmt.Printf("push queue: debounce=%s poll=%s max_attempts=%d worker=%s\n",
+		cfg.PushChatDebounce, cfg.PushNotifyWorkerInterval, cfg.PushNotifyMaxAttempts, cfg.ServerInstanceID)
+
+	opsHTTP := opshandler.New(chatNotifyQueue, cfg.OpsHealthToken)
+	if cfg.OpsHealthToken != "" {
+		fmt.Println("ops: push-notify-health enabled (X-Ops-Token)")
 	}
 
 	authHTTP.SetSessionReplacedHook(func(userID bson.ObjectID, activeSessionID string) {
@@ -293,12 +304,7 @@ func run() error {
 	countriesHTTP := countrieshandler.New()
 
 	mux := http.NewServeMux()
-	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP, chatHTTP, mediaHTTP, liveHTTP, devicesHTTP, countriesHTTP)
-	(&notify.CallbackHandler{
-		Tracker: deliveryTracker,
-		AppKey:  cfg.JPushAppKey,
-		Secret:  cfg.JPushMasterSecret,
-	}).RegisterRoutes(mux)
+	routes.Register(mux, authHTTP, usersHTTP, friendsHTTP, chatHTTP, mediaHTTP, liveHTTP, devicesHTTP, countriesHTTP, opsHTTP)
 
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,

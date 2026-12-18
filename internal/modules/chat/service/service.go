@@ -1157,8 +1157,8 @@ func (s *Service) LookupOutgoingReceiptStatus(ctx context.Context, in LookupRece
 }
 
 // MarkMessageDelivered upgrades a private message from sent to delivered when the
-// recipient device confirmed receipt (client ACK or JPush 送达). Never call this
-// solely because a WebSocket frame was enqueued.
+// recipient device confirmed receipt (client ACK). Never call this
+// solely because a WebSocket frame was enqueued or because FCM accepted a push.
 // Duplicate calls and already-read messages are no-ops (Changed=false).
 func (s *Service) MarkMessageDelivered(ctx context.Context, messageID string) (*DeliveredReceipt, error) {
 	oid, err := parseObjectID(messageID, "message_id")

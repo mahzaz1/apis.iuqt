@@ -29,8 +29,11 @@ const (
 	EventConversationDeleted = "conversation.deleted"
 	EventPresenceUpdate      = "presence.update"
 	// EventClientVisibility is client → server: app foreground/background + open chat.
-	// Used so minimized / other-screen users still get JPush while viewing a chat suppresses it.
-	EventClientVisibility   = "client.visibility"
+	// Used so minimized / other-screen users still get tray push while viewing a chat suppresses it.
+	EventClientVisibility = "client.visibility"
+	// EventNotificationClear is server → client: dismiss tray notifications for one conversation.
+	// The API cannot clear OS notifications directly; Flutter must cancel local notifications.
+	EventNotificationClear = "notification.clear"
 	EventGroupUpdated       = "group.updated"
 	EventGroupMemberAdded   = "group.member_added"
 	EventGroupMemberRemoved = "group.member_removed"

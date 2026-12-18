@@ -242,7 +242,7 @@ func TestHandleGroupMessageFanout(t *testing.T) {
 	assertEnvelopeType(t, readPayload(t, sender.send), EventMessageSent)
 	assertEnvelopeType(t, readPayload(t, clientA.send), EventMessageNew)
 	assertEnvelopeType(t, readPayload(t, clientB.send), EventMessageNew)
-	// WhatsApp-like: WS fan-out alone must not mark delivered (needs ACK / JPush 送达).
+	// WhatsApp-like: WS fan-out alone must not mark delivered (needs client ACK).
 	if stub.deliverCalls != 0 {
 		t.Fatalf("online group fan-out must not auto-deliver, deliverCalls=%d", stub.deliverCalls)
 	}
@@ -360,8 +360,12 @@ func TestHandleMessageReadNotifiesSenderAndReader(t *testing.T) {
 	reader.handleIncoming(raw)
 
 	senderPayload := readPayload(t, sender.send)
-	readerPayload := readPayload(t, reader.send)
 	assertEnvelopeType(t, senderPayload, EventMessageRead)
+
+	// Reader first receives notification.clear (multi-device tray sync), then message.read.
+	readerFirst := readPayload(t, reader.send)
+	assertEnvelopeType(t, readerFirst, EventNotificationClear)
+	readerPayload := readPayload(t, reader.send)
 	assertEnvelopeType(t, readerPayload, EventMessageRead)
 	assertUnreadCount(t, readerPayload, 1)
 }
@@ -395,6 +399,18 @@ func TestHandleMessageReadDuplicateIsNoop(t *testing.T) {
 	case payload := <-sender.send:
 		t.Fatalf("duplicate read should not notify sender, got %s", payload)
 	case <-time.After(50 * time.Millisecond):
+	}
+	// notification.clear may still go to the reader; that is intentional and not a tick event.
+	drainNonBlocking(reader.send)
+}
+
+func drainNonBlocking(ch <-chan []byte) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
 	}
 }
 

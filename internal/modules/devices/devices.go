@@ -1,2 +1,2 @@
-// Package devices holds push device token registration (JPush registration IDs).
+// Package devices holds push device token registration.
 package devices

@@ -74,7 +74,10 @@ func (m *memTokens) DeleteByToken(_ context.Context, token string) error {
 
 func TestFirebasePushSendToUsers(t *testing.T) {
 	uid := bson.NewObjectID()
-	tokens := &memTokens{tokens: []deviceToken{{UserID: uid, Token: "tok-a"}, {UserID: uid, Token: "tok-b"}}}
+	tokens := &memTokens{tokens: []deviceToken{
+		{UserID: uid, Token: "tok-a", Platform: "android"},
+		{UserID: uid, Token: "tok-b", Platform: "ios"},
+	}}
 	messenger := &mockMessenger{}
 	sender := NewFirebasePushWithClient(messenger, tokens)
 
@@ -91,17 +94,130 @@ func TestFirebasePushSendToUsers(t *testing.T) {
 	if len(messenger.messages) != 2 {
 		t.Fatalf("expected 2 messages, got %d", len(messenger.messages))
 	}
-	if messenger.messages[0].Data["type"] != "incoming_call" {
-		t.Fatalf("unexpected data: %#v", messenger.messages[0].Data)
+	msg := messenger.messages[0]
+	if msg.Data["type"] != "incoming_call" {
+		t.Fatalf("unexpected data: %#v", msg.Data)
 	}
-	if messenger.messages[0].Android == nil || messenger.messages[0].Android.Priority != "high" {
+	if msg.Notification == nil || msg.Notification.Title == "" || msg.Notification.Body == "" {
+		t.Fatalf("expected notification title/body, got %#v", msg.Notification)
+	}
+	if msg.Android == nil || msg.Android.Priority != "high" {
 		t.Fatalf("expected high Android priority")
 	}
+	if msg.Android.Notification == nil || msg.Android.Notification.ChannelID != androidChannelCalls {
+		t.Fatalf("expected calls channel, got %#v", msg.Android.Notification)
+	}
+	if msg.APNS == nil || msg.APNS.Payload == nil || msg.APNS.Payload.Aps == nil || msg.APNS.Payload.Aps.Alert == nil {
+		t.Fatalf("expected APNS alert payload")
+	}
+}
+
+func TestFirebasePushNewMessageAndroidIsDataOnly(t *testing.T) {
+	uid := bson.NewObjectID()
+	tokens := &memTokens{tokens: []deviceToken{{UserID: uid, Token: "tok", Platform: "android"}}}
+	messenger := &mockMessenger{}
+	sender := NewFirebasePushWithClient(messenger, tokens)
+	_ = sender.SendToUsers(context.Background(), []bson.ObjectID{uid}, PushPayload{
+		Type: TypeNewMessage, ConversationID: "c1", MessageID: "m1", Preview: "hi", SenderName: "Bob",
+	})
+	if len(messenger.messages) != 1 {
+		t.Fatalf("expected 1 message")
+	}
+	msg := messenger.messages[0]
+	if msg.Notification != nil {
+		t.Fatalf("android new_message must be data-only, got notification %#v", msg.Notification)
+	}
+	if msg.Android == nil || msg.Android.Priority != "high" || msg.Android.Notification != nil {
+		t.Fatalf("expected high-priority data-only android config, got %#v", msg.Android)
+	}
+	if msg.Android.CollapseKey != "chat:c1" {
+		t.Fatalf("android CollapseKey=%q want chat:c1", msg.Android.CollapseKey)
+	}
+	if msg.Data["ack_required"] != "true" || msg.Data["title"] != "Bob" || msg.Data["body"] != "hi" {
+		t.Fatalf("unexpected data %#v", msg.Data)
+	}
+	if msg.Data["android_channel_id"] != androidChannelMessages {
+		t.Fatalf("channel=%q", msg.Data["android_channel_id"])
+	}
+}
+
+func TestFirebasePushNewMessageIOSKeepsAlert(t *testing.T) {
+	uid := bson.NewObjectID()
+	tokens := &memTokens{tokens: []deviceToken{{UserID: uid, Token: "tok", Platform: "ios"}}}
+	messenger := &mockMessenger{}
+	sender := NewFirebasePushWithClient(messenger, tokens)
+	_ = sender.SendToUsers(context.Background(), []bson.ObjectID{uid}, PushPayload{
+		Type: TypeNewMessage, ConversationID: "c1", MessageID: "m1", Preview: "hi", SenderName: "Bob",
+	})
+	msg := messenger.messages[0]
+	if msg.Notification == nil || msg.Notification.Title != "Bob" {
+		t.Fatalf("ios new_message needs alert notification, got %#v", msg.Notification)
+	}
+	if msg.APNS == nil || msg.APNS.Payload.Aps.Alert == nil {
+		t.Fatal("expected APNS alert")
+	}
+	if msg.APNS.Headers["apns-collapse-id"] != "chat:c1" {
+		t.Fatalf("apns-collapse-id=%q", msg.APNS.Headers["apns-collapse-id"])
+	}
+	if msg.APNS.Payload.Aps.ThreadID != "chat:c1" {
+		t.Fatalf("thread-id=%q", msg.APNS.Payload.Aps.ThreadID)
+	}
+}
+
+func TestFirebasePushSkipsEmptyOrUnknownPlatform(t *testing.T) {
+	uid := bson.NewObjectID()
+	tokens := &memTokens{tokens: []deviceToken{
+		{UserID: uid, Token: "tok-empty", Platform: ""},
+		{UserID: uid, Token: "tok-web", Platform: "web"},
+	}}
+	messenger := &mockMessenger{}
+	sender := NewFirebasePushWithClient(messenger, tokens)
+	_ = sender.SendToUsers(context.Background(), []bson.ObjectID{uid}, PushPayload{
+		Type: TypeNewMessage, ConversationID: "c1", MessageID: "m1", Preview: "hi", SenderName: "Bob",
+	})
+	if messenger.calls != 0 || len(messenger.messages) != 0 {
+		t.Fatalf("empty/unknown platforms must be skipped, calls=%d msgs=%d", messenger.calls, len(messenger.messages))
+	}
+}
+
+func TestFirebasePushSendEachRetriesThenSucceeds(t *testing.T) {
+	uid := bson.NewObjectID()
+	tokens := &memTokens{tokens: []deviceToken{{UserID: uid, Token: "tok", Platform: "android"}}}
+	messenger := &flakyMessenger{failTimes: 2}
+	sender := NewFirebasePushWithClient(messenger, tokens)
+	if err := sender.SendToUsers(context.Background(), []bson.ObjectID{uid}, PushPayload{
+		Type: TypeNewMessage, ConversationID: "c1", MessageID: "m1", Preview: "hi",
+	}); err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if messenger.calls != 3 {
+		t.Fatalf("expected 3 attempts, got %d", messenger.calls)
+	}
+}
+
+type flakyMessenger struct {
+	calls     int
+	failTimes int
+}
+
+func (m *flakyMessenger) SendEach(_ context.Context, messages []*messaging.Message) (*messaging.BatchResponse, error) {
+	m.calls++
+	if m.calls <= m.failTimes {
+		return nil, errors.New("temporary unavailable")
+	}
+	responses := make([]*messaging.SendResponse, len(messages))
+	for i := range messages {
+		responses[i] = &messaging.SendResponse{Success: true, MessageID: "ok"}
+	}
+	return &messaging.BatchResponse{SuccessCount: len(messages), Responses: responses}, nil
 }
 
 func TestFirebasePushDropsUnregisteredToken(t *testing.T) {
 	uid := bson.NewObjectID()
-	tokens := &memTokens{tokens: []deviceToken{{UserID: uid, Token: "bad-tok"}, {UserID: uid, Token: "good-tok"}}}
+	tokens := &memTokens{tokens: []deviceToken{
+		{UserID: uid, Token: "bad-tok", Platform: "android"},
+		{UserID: uid, Token: "good-tok", Platform: "android"},
+	}}
 	messenger := &mockMessenger{
 		resp: &messaging.BatchResponse{
 			FailureCount: 1,
@@ -122,49 +238,79 @@ func TestFirebasePushDropsUnregisteredToken(t *testing.T) {
 	}
 }
 
-func TestFirebasePushSendEachErrorDoesNotFail(t *testing.T) {
+func TestFirebasePushSendEachTotalFailureReturnsError(t *testing.T) {
 	uid := bson.NewObjectID()
-	tokens := &memTokens{tokens: []deviceToken{{UserID: uid, Token: "tok"}}}
+	tokens := &memTokens{tokens: []deviceToken{{UserID: uid, Token: "tok", Platform: "android"}}}
 	messenger := &mockMessenger{err: errors.New("network down")}
 	sender := NewFirebasePushWithClient(messenger, tokens)
-	if err := sender.SendToUsers(context.Background(), []bson.ObjectID{uid}, PushPayload{Type: "call_ended", CallID: "c1"}); err != nil {
-		t.Fatalf("expected nil error, got %v", err)
+	// Total failure must surface so the durable chat queue can retry with backoff.
+	// Async callers still ignore the error.
+	if err := sender.SendToUsers(context.Background(), []bson.ObjectID{uid}, PushPayload{Type: "call_ended", CallID: "c1"}); err == nil {
+		t.Fatal("expected error when all FCM sends fail")
 	}
 }
 
-func TestNewPushSenderFallsBackWithoutCredentials(t *testing.T) {
-	sender, querier, note, err := NewPushSender(JPushConfig{}, &memTokens{})
+func TestNewPushSenderUsesLoggingWithoutProvider(t *testing.T) {
+	sender, note, err := NewPushSender(context.Background(), FCMConfig{}, &memTokens{})
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if _, ok := sender.(LoggingPush); !ok {
 		t.Fatalf("expected LoggingPush, got %T (%s)", sender, note)
 	}
-	if querier != nil {
-		t.Fatal("expected nil status querier without credentials")
-	}
 }
 
 func TestNewPushSenderRequiredFailsWithoutCredentials(t *testing.T) {
-	_, _, _, err := NewPushSender(JPushConfig{Required: true}, &memTokens{})
+	_, note, err := NewPushSender(context.Background(), FCMConfig{Required: true}, &memTokens{})
 	if err == nil {
-		t.Fatal("expected error when JPush required")
+		t.Fatalf("expected error when FCM required, note=%s", note)
 	}
 }
 
-func TestNewPushSenderUsesJPushWhenConfigured(t *testing.T) {
-	sender, querier, note, err := NewPushSender(JPushConfig{
-		AppKey:       "demo-app-key",
-		MasterSecret: "demo-master-secret",
+func TestNewPushSenderRequiredFailsWhenFileMissing(t *testing.T) {
+	_, _, err := NewPushSender(context.Background(), FCMConfig{
+		Required: true, ProjectID: "iuqt-chat", CredentialsFile: "/tmp/iuqt-missing-fcm-sa.json",
+	}, &memTokens{})
+	if err == nil {
+		t.Fatal("expected error when credentials file missing and Required")
+	}
+}
+
+func TestNewPushSenderNoopWithoutTokens(t *testing.T) {
+	sender, note, err := NewPushSender(context.Background(), FCMConfig{}, nil)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if _, ok := sender.(NoopPush); !ok {
+		t.Fatalf("expected NoopPush, got %T (%s)", sender, note)
+	}
+}
+
+func TestNewPushSenderUsesFirebaseWhenConfigured(t *testing.T) {
+	cred := filepath.Join("..", "..", "..", "..", "iuqt-chat-firebase-adminsdk-fbsvc-410406e761.json")
+	if _, err := os.Stat(cred); err != nil {
+		t.Skip("service account JSON not present in repo root")
+	}
+	sender, note, err := NewPushSender(context.Background(), FCMConfig{
+		ProjectID: "iuqt-chat", CredentialsFile: cred,
+	}, &memTokens{})
+	if err != nil {
+		t.Fatalf("unexpected err: %v (%s)", err, note)
+	}
+	if _, ok := sender.(*FirebasePush); !ok {
+		t.Fatalf("expected *FirebasePush, got %T (%s)", sender, note)
+	}
+}
+
+func TestNewPushSenderFallsBackWhenCredentialsMissingOnDisk(t *testing.T) {
+	sender, note, err := NewPushSender(context.Background(), FCMConfig{
+		ProjectID: "iuqt-chat", CredentialsFile: "/tmp/iuqt-missing-fcm-sa.json",
 	}, &memTokens{})
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if _, ok := sender.(*JPushPush); !ok {
-		t.Fatalf("expected *JPushPush, got %T note=%s", sender, note)
-	}
-	if querier == nil {
-		t.Fatal("expected status querier")
+	if _, ok := sender.(LoggingPush); !ok {
+		t.Fatalf("expected LoggingPush fallback, got %T (%s)", sender, note)
 	}
 }
 

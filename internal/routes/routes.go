@@ -10,6 +10,7 @@ import (
 	friendshandler "apis.iuqt/internal/modules/friends/handler"
 	livehandler "apis.iuqt/internal/modules/live/handler"
 	mediahandler "apis.iuqt/internal/modules/media/handler"
+	opshandler "apis.iuqt/internal/modules/ops"
 	usershandler "apis.iuqt/internal/modules/users/handler"
 	"apis.iuqt/pkg/utils"
 )
@@ -25,6 +26,7 @@ func Register(
 	live *livehandler.Handler,
 	devices *deviceshandler.Handler,
 	countries *countrieshandler.Handler,
+	ops *opshandler.Handler,
 ) {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		utils.JSON(w, http.StatusOK, map[string]string{
@@ -55,5 +57,8 @@ func Register(
 	}
 	if devices != nil {
 		devices.RegisterRoutes(mux)
+	}
+	if ops != nil {
+		ops.RegisterRoutes(mux)
 	}
 }

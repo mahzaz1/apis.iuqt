@@ -6,7 +6,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// Push payload type constants delivered via JPush extras["type"].
+// Push payload type constants delivered via push extras["type"].
 const (
 	TypeIncomingCall    = "incoming_call"
 	TypeCallCancelled   = "call_cancelled"
@@ -20,7 +20,7 @@ const (
 	TypeSessionReplaced = "session_replaced"
 )
 
-// PushPayload is data delivered via JPush (notification + extras).
+// PushPayload is data delivered via push notification extras.
 type PushPayload struct {
 	Type string `json:"type"`
 
@@ -39,6 +39,8 @@ type PushPayload struct {
 	Preview     string `json:"preview,omitempty"`
 	SenderID    string `json:"sender_id,omitempty"`
 	SenderName  string `json:"sender_name,omitempty"`
+	// UnreadCount is conversation unread from Mongo (source of truth) at send time.
+	UnreadCount int64 `json:"unread_count,omitempty"`
 
 	// Friends / groups / session
 	RequestID string `json:"request_id,omitempty"`
@@ -47,20 +49,16 @@ type PushPayload struct {
 	GroupName string `json:"group_name,omitempty"`
 }
 
-// PushSender delivers background notifications. Implementations may be Noop or JPush.
+// PushSender delivers background notifications. Implementations may be Noop or LoggingPush.
 type PushSender interface {
 	SendToUsers(ctx context.Context, userIDs []bson.ObjectID, payload PushPayload) error
 }
 
-// NoopPush ignores push delivery (used when JPush is not configured).
+// NoopPush ignores push delivery (used when no provider is configured).
 type NoopPush struct{}
 
 func (NoopPush) SendToUsers(context.Context, []bson.ObjectID, PushPayload) error {
 	return nil
-}
-
-func (NoopPush) SendToUsersWithReceipt(context.Context, []bson.ObjectID, PushPayload) (*PushReceipt, error) {
-	return &PushReceipt{Outcome: PushOutcomeSkipped}, nil
 }
 
 // WSNotifier delivers WebSocket envelopes to users.

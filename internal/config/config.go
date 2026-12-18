@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,9 @@ type Config struct {
 	MongoDB  string
 
 	RedisAddr string
+	// RedisRequired when true: failing to connect Redis aborts startup.
+	// Required for multi-instance presence, viewing, and WebSocket fan-out.
+	RedisRequired bool
 
 	// ServerInstanceID identifies this process in distributed presence records.
 	// Generated at startup when SERVER_INSTANCE_ID is empty.
@@ -74,14 +78,20 @@ type Config struct {
 	// CallDisconnectGrace is how long to wait after LiveKit leave before ending 1:1.
 	CallDisconnectGrace time.Duration
 
-	// JPush (Jiguang) server push — AppKey + Master Secret from the console.
-	JPushAppKey         string
-	JPushMasterSecret   string
-	JPushAPNsProduction bool
-	// JPushCallbackURL public HTTPS URL for 送达回执 (VIP; must match JPush console).
-	JPushCallbackURL string
-	// JPushRequired when true refuses silent LoggingPush fallback (B1).
-	JPushRequired bool
+	// FCM (Firebase Cloud Messaging) server push.
+	FCMCredentialsFile string
+	FCMProjectID       string
+	// FCMRequired when true: missing/invalid FCM credentials abort startup (no LoggingPush).
+	FCMRequired bool
+
+	// Chat push aggregation (durable Mongo queue).
+	PushChatDebounce         time.Duration
+	PushNotifyWorkerInterval time.Duration
+	PushNotifyMaxAttempts    int
+
+	// OpsHealthToken protects GET /api/v1/ops/push-notify-health (header X-Ops-Token).
+	// Empty disables the endpoint (404).
+	OpsHealthToken string
 }
 
 // Load reads configuration from the environment.
@@ -147,6 +157,19 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("CALL_DISCONNECT_GRACE: %w", err)
 	}
 
+	pushChatDebounce, err := parseDuration(getEnv("PUSH_CHAT_DEBOUNCE", "2s"))
+	if err != nil {
+		return nil, fmt.Errorf("PUSH_CHAT_DEBOUNCE: %w", err)
+	}
+	pushWorkerInterval, err := parseDuration(getEnv("PUSH_NOTIFY_WORKER_INTERVAL", "500ms"))
+	if err != nil {
+		return nil, fmt.Errorf("PUSH_NOTIFY_WORKER_INTERVAL: %w", err)
+	}
+	pushMaxAttempts, err := parseInt(getEnv("PUSH_NOTIFY_MAX_ATTEMPTS", "8"))
+	if err != nil {
+		return nil, fmt.Errorf("PUSH_NOTIFY_MAX_ATTEMPTS: %w", err)
+	}
+
 	smtpUser := firstNonEmpty(os.Getenv("SMTP_USER"), os.Getenv("GMAIL_USER"))
 	smtpPassword := firstNonEmpty(os.Getenv("SMTP_PASSWORD"), os.Getenv("GMAIL_APP_PASSWORD"))
 	emailFrom := firstNonEmpty(os.Getenv("EMAIL_FROM"), smtpUser)
@@ -159,7 +182,8 @@ func Load() (*Config, error) {
 		MongoURI: os.Getenv("MONGO_URI"),
 		MongoDB:  getEnv("MONGO_DB", "iuqt"),
 
-		RedisAddr: getEnv("REDIS_ADDR", "localhost:6379"),
+		RedisAddr:     getEnv("REDIS_ADDR", "localhost:6379"),
+		RedisRequired: envBool("REDIS_REQUIRED", false),
 
 		ServerInstanceID:  strings.TrimSpace(os.Getenv("SERVER_INSTANCE_ID")),
 		PresenceTTL:       presenceTTL,
@@ -197,17 +221,29 @@ func Load() (*Config, error) {
 		CallRingTimeout:     callRingTimeout,
 		CallDisconnectGrace: callDisconnectGrace,
 
-		JPushAppKey:         strings.TrimSpace(os.Getenv("JPUSH_APP_KEY")),
-		JPushMasterSecret:   strings.TrimSpace(os.Getenv("JPUSH_MASTER_SECRET")),
-		JPushAPNsProduction: envBool("JPUSH_APNS_PRODUCTION", false),
-		JPushCallbackURL:    strings.TrimSpace(os.Getenv("JPUSH_CALLBACK_URL")),
-		JPushRequired:       envBool("JPUSH_REQUIRED", false),
+		FCMCredentialsFile: strings.TrimSpace(os.Getenv("FCM_CREDENTIALS_FILE")),
+		FCMProjectID:       strings.TrimSpace(os.Getenv("FCM_PROJECT_ID")),
+		FCMRequired:        envBool("FCM_REQUIRED", false),
+
+		PushChatDebounce:         pushChatDebounce,
+		PushNotifyWorkerInterval: pushWorkerInterval,
+		PushNotifyMaxAttempts:    pushMaxAttempts,
+
+		OpsHealthToken: strings.TrimSpace(os.Getenv("OPS_HEALTH_TOKEN")),
 	}
-	// Production defaults to requiring real JPush unless explicitly disabled.
-	if !envBoolSet("JPUSH_REQUIRED") {
-		env := strings.ToLower(cfg.AppEnv)
-		if env == "production" || env == "prod" {
-			cfg.JPushRequired = true
+	// production / prod / staging require real FCM unless FCM_REQUIRED is explicitly set.
+	if !envBoolSet("FCM_REQUIRED") {
+		env := strings.ToLower(strings.TrimSpace(cfg.AppEnv))
+		if env == "production" || env == "prod" || env == "staging" {
+			cfg.FCMRequired = true
+		}
+	}
+	// Same environments require Redis for multi-instance WS fan-out / presence / viewing
+	// unless REDIS_REQUIRED is explicitly set.
+	if !envBoolSet("REDIS_REQUIRED") {
+		env := strings.ToLower(strings.TrimSpace(cfg.AppEnv))
+		if env == "production" || env == "prod" || env == "staging" {
+			cfg.RedisRequired = true
 		}
 	}
 
@@ -271,8 +307,46 @@ func Load() (*Config, error) {
 	if cfg.CallDisconnectGrace < 0 {
 		return nil, fmt.Errorf("CALL_DISCONNECT_GRACE must not be negative")
 	}
+	if cfg.PushChatDebounce <= 0 {
+		return nil, fmt.Errorf("PUSH_CHAT_DEBOUNCE must be positive")
+	}
+	if cfg.PushNotifyWorkerInterval <= 0 {
+		return nil, fmt.Errorf("PUSH_NOTIFY_WORKER_INTERVAL must be positive")
+	}
+	if cfg.PushNotifyMaxAttempts <= 0 {
+		return nil, fmt.Errorf("PUSH_NOTIFY_MAX_ATTEMPTS must be positive")
+	}
 	// LiveKit credentials are optional at boot so local unit tests and non-call
 	// routes keep working; call APIs return 503 when the client is not configured.
+
+	if cfg.RedisRequired {
+		if strings.TrimSpace(cfg.RedisAddr) == "" {
+			return nil, fmt.Errorf("REDIS_ADDR is required when Redis is required (APP_ENV=%s)", cfg.AppEnv)
+		}
+	}
+
+	if cfg.FCMRequired {
+		if cfg.FCMProjectID == "" {
+			return nil, fmt.Errorf("FCM_PROJECT_ID is required when FCM is required (APP_ENV=%s)", cfg.AppEnv)
+		}
+		if cfg.FCMCredentialsFile == "" {
+			return nil, fmt.Errorf("FCM_CREDENTIALS_FILE is required when FCM is required (APP_ENV=%s)", cfg.AppEnv)
+		}
+		credPath := cfg.FCMCredentialsFile
+		if !filepath.IsAbs(credPath) {
+			if abs, err := filepath.Abs(credPath); err == nil {
+				credPath = abs
+				cfg.FCMCredentialsFile = abs
+			}
+		}
+		st, err := os.Stat(credPath)
+		if err != nil {
+			return nil, fmt.Errorf("FCM_CREDENTIALS_FILE %q: %w", credPath, err)
+		}
+		if st.IsDir() {
+			return nil, fmt.Errorf("FCM_CREDENTIALS_FILE %q is a directory", credPath)
+		}
+	}
 
 	return cfg, nil
 }

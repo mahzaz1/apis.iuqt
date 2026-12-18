@@ -1,13 +1,14 @@
 package notify
 
 import (
+	"fmt"
 	"strings"
 	"unicode/utf8"
 )
 
 const maxPreviewRunes = 120
 
-// payloadToData flattens PushPayload into JPush/FCM string extras.
+// payloadToData flattens PushPayload into string extras for push providers.
 func payloadToData(p PushPayload) map[string]string {
 	data := map[string]string{"type": p.Type}
 	put := func(key, val string) {
@@ -31,6 +32,9 @@ func payloadToData(p PushPayload) map[string]string {
 	put("user_id", p.UserID)
 	put("user_name", p.UserName)
 	put("group_name", p.GroupName)
+	if p.UnreadCount > 0 {
+		put("unread_count", FormatUnread(p.UnreadCount))
+	}
 	return data
 }
 
@@ -76,6 +80,13 @@ func AlertTitleBody(p PushPayload) (title, alert string) {
 			if alert == "" {
 				alert = "New message"
 			}
+		}
+		// Aggregated offline bursts: keep latest preview as body; when many unread,
+		// prefer an explicit summary so tray text stays useful without inventing counts.
+		if p.UnreadCount > 1 && strings.TrimSpace(p.Preview) != "" {
+			alert = fmt.Sprintf("%s (%d)", alert, p.UnreadCount)
+		} else if p.UnreadCount > 1 {
+			alert = fmt.Sprintf("%d new messages", p.UnreadCount)
 		}
 	case TypeFriendRequest:
 		title = "Friend request"

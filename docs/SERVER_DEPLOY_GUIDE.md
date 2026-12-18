@@ -40,7 +40,7 @@ Absolute key path if needed: `/Users/mac/Documents/Projects/apis.iuqt/docs/iuqq_
 Before installing **anything** on the server:
 
 1. Check what is already installed (`command -v`, `systemctl`, ports, `/opt/iuqt`).
-2. Check what the **current** API binary actually needs at runtime (today: MongoDB Atlas via `.env` + HTTP listen — not local Redis/NATS/Mongo/Docker/Go).
+2. Check what the **current** API binary actually needs at runtime (MongoDB Atlas, Redis, FCM credentials, HTTP listen — not local Mongo/NATS/Docker/Go).
 3. Install **only** the gap: missing required packages / dirs / unit / Nginx / cert.
 4. Skip heavy or unused stacks. Do not “prepare the whole world.”
 
@@ -54,7 +54,7 @@ Before installing **anything** on the server:
 | Go toolchain | **No** | Build on Mac, upload binary |
 | Docker / containerd | **No** | Not used for this deploy |
 | Local MongoDB | **No** | Atlas remote |
-| Redis (`redis-server`) | **Yes** (presence / online status) | `.env` `REDIS_ADDR=localhost:6379`; API starts without it but online/last-seen across reconnects needs Redis |
+| Redis (`redis-server`) | **Yes** (staging/production) | Presence, conversation viewing, cross-replica WebSocket fan-out. With `APP_ENV=staging\|production` the process **exits** if Redis is unreachable |
 | NATS | **No** | Not used by current `cmd/api` |
 | Node / npm / fail2ban / build-essential | **No** | Unnecessary / heavier than needed |
 

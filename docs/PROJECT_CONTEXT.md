@@ -247,13 +247,14 @@ Database design should cover:
 - Cross-region synchronization records.
 - Media IDs, metadata, and ownership information.
 
-Redis will be used for caching, presence and temporary data.
+Redis will be used for caching, presence, viewing state, and in-region WebSocket fan-out.
 Distributed WebSocket presence uses namespaced Redis keys with per-connection TTL
 (`iuqt:presence:conn:{user_id}:{connection_id}` and `iuqt:presence:user:{user_id}`).
-Presence tracks online connections across instances; it does not deliver chat messages
-across servers (NATS JetStream will handle that later).
-
-NATS JetStream will be used for regional events and cross-region communication.
+Conversation viewing uses `iuqt:presence:viewing:*` so every API replica can suppress tray push.
+Cross-replica real-time delivery uses Redis Pub/Sub channel `iuqt:realtime:fanout`
+(`realtime.Fanout`): every user-targeted WebSocket envelope is published so sockets on
+other API instances receive the same event. Pub/Sub is best-effort; clients must still
+sync history on reconnect. NATS JetStream remains the planned durable/cross-region bus.
 
 Design the database to support regional data ownership and reliable synchronization.
 

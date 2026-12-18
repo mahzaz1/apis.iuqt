@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 
 	devicesrepo "apis.iuqt/internal/modules/devices/repository"
@@ -17,16 +18,42 @@ import (
 type FCMConfig struct {
 	CredentialsFile string
 	ProjectID       string
+	// Required when true: missing or invalid credentials are a hard startup error
+	// (no silent LoggingPush). Used for production/staging.
+	Required bool
 }
 
 // Configured reports whether both FCM_CREDENTIALS_FILE and FCM_PROJECT_ID are set
 // and the credentials file exists on disk.
 func (c FCMConfig) Configured() bool {
-	if strings.TrimSpace(c.CredentialsFile) == "" || strings.TrimSpace(c.ProjectID) == "" {
+	path := c.resolvedCredentialsFile()
+	if path == "" || strings.TrimSpace(c.ProjectID) == "" {
 		return false
 	}
-	st, err := os.Stat(c.CredentialsFile)
+	st, err := os.Stat(path)
 	return err == nil && !st.IsDir()
+}
+
+func (c FCMConfig) resolvedCredentialsFile() string {
+	raw := strings.TrimSpace(c.CredentialsFile)
+	if raw == "" {
+		return ""
+	}
+	if filepath.IsAbs(raw) {
+		return raw
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return raw
+	}
+	return abs
+}
+
+// WithResolvedPath returns a copy with CredentialsFile expanded to an absolute path.
+func (c FCMConfig) WithResolvedPath() FCMConfig {
+	out := c
+	out.CredentialsFile = c.resolvedCredentialsFile()
+	return out
 }
 
 // DeviceTokenSource loads device tokens for users.
@@ -36,8 +63,9 @@ type DeviceTokenSource interface {
 }
 
 type deviceToken struct {
-	UserID bson.ObjectID
-	Token  string
+	UserID   bson.ObjectID
+	Token    string
+	Platform string // android | ios
 }
 
 // RepoTokenSource adapts devices repository.
@@ -55,7 +83,11 @@ func (s RepoTokenSource) ListTokensByUsers(ctx context.Context, userIDs []bson.O
 	}
 	out := make([]deviceToken, 0, len(items))
 	for _, d := range items {
-		out = append(out, deviceToken{UserID: d.UserID, Token: d.Token})
+		out = append(out, deviceToken{
+			UserID:   d.UserID,
+			Token:    d.Token,
+			Platform: strings.ToLower(strings.TrimSpace(d.Platform)),
+		})
 	}
 	return out, nil
 }
@@ -67,16 +99,10 @@ func (s RepoTokenSource) DeleteByToken(ctx context.Context, token string) error 
 	return s.Repo.DeleteByToken(ctx, token)
 }
 
-// LoggingPush logs push intents when JPush is not configured. Used so call
-// flows exercise the notifier path without inventing credentials.
+// LoggingPush logs push intents when no real push provider is configured.
+// Used in local/dev only when FCM is not required.
 type LoggingPush struct {
 	Tokens DeviceTokenSource
-}
-
-// SendToUsers logs the payload and target token count. Does not claim delivery.
-func (p LoggingPush) SendToUsersWithReceipt(ctx context.Context, userIDs []bson.ObjectID, payload PushPayload) (*PushReceipt, error) {
-	_ = p.SendToUsers(ctx, userIDs, payload)
-	return nil, nil
 }
 
 func (p LoggingPush) SendToUsers(ctx context.Context, userIDs []bson.ObjectID, payload PushPayload) error {
@@ -89,49 +115,43 @@ func (p LoggingPush) SendToUsers(ctx context.Context, userIDs []bson.ObjectID, p
 		n = len(tokens)
 	}
 	raw, _ := json.Marshal(payload)
-	log.Printf("jpush skipped (credentials not configured): users=%d tokens=%d payload=%s", len(userIDs), n, string(raw))
+	log.Printf("push skipped (no provider configured): users=%d tokens=%d payload=%s", len(userIDs), n, string(raw))
 	return nil
 }
 
-// NewPushSender returns a JPush PushSender.
+// NewPushSender returns a PushSender.
+// When FCM is configured, returns FirebasePush.
 // When cfg.Required is true and credentials are missing/invalid, returns an error
-// instead of silently logging (B1). Non-required environments may use LoggingPush/NoopPush.
-func NewPushSender(cfg JPushConfig, tokens DeviceTokenSource) (PushSender, DeliveryStatusQuerier, string, error) {
-	callbackNote := "callback=off"
-	if strings.TrimSpace(cfg.CallbackURL) != "" {
-		callbackNote = "callback=on"
+// (no silent LoggingPush). Non-required environments may use LoggingPush/NoopPush.
+// FCM HTTP accept/send success never marks chat messages delivered — only client ACK does.
+func NewPushSender(ctx context.Context, cfg FCMConfig, tokens DeviceTokenSource) (PushSender, string, error) {
+	cfg = cfg.WithResolvedPath()
+	if cfg.Configured() {
+		sender, err := NewFirebasePush(ctx, cfg, tokens)
+		if err != nil {
+			note := fmt.Sprintf("FCM init failed project=%s: %v", strings.TrimSpace(cfg.ProjectID), err)
+			if cfg.Required {
+				return nil, note, fmt.Errorf("FCM required but initialization failed: %w", err)
+			}
+			return nil, note, err
+		}
+		note := fmt.Sprintf("FCM ready provider=fcm project=%s credentials=%s", strings.TrimSpace(cfg.ProjectID), filepath.Base(cfg.CredentialsFile))
+		return sender, note, nil
 	}
-	apnsMode := "sandbox"
-	if cfg.APNsProduction {
-		apnsMode = "production"
-	}
-	if !cfg.Configured() {
-		note := fmt.Sprintf(
-			"JPush disabled (app_key=%s apns=%s %s); set JPUSH_APP_KEY + JPUSH_MASTER_SECRET",
-			cfg.MaskedAppKey(), apnsMode, callbackNote,
+
+	incomplete := strings.TrimSpace(cfg.ProjectID) != "" || strings.TrimSpace(cfg.CredentialsFile) != ""
+	note := "FCM not configured"
+	if incomplete {
+		note = fmt.Sprintf(
+			"FCM incomplete (project=%q credentials=%q); set FCM_PROJECT_ID and a readable FCM_CREDENTIALS_FILE",
+			strings.TrimSpace(cfg.ProjectID), strings.TrimSpace(cfg.CredentialsFile),
 		)
-		if cfg.Required {
-			return nil, nil, note, fmt.Errorf("JPush required but credentials missing")
-		}
-		if tokens == nil {
-			return NoopPush{}, nil, note + "; using NoopPush", nil
-		}
-		return LoggingPush{Tokens: tokens}, nil, note + "; using LoggingPush (no real delivery)", nil
 	}
-	sender, err := NewJPushPush(cfg, tokens)
-	if err != nil {
-		note := fmt.Sprintf("JPush init failed (%v) app_key=%s", err, cfg.MaskedAppKey())
-		if cfg.Required {
-			return nil, nil, note, err
-		}
-		if tokens == nil {
-			return NoopPush{}, nil, note + "; using NoopPush", nil
-		}
-		return LoggingPush{Tokens: tokens}, nil, note + "; using LoggingPush", nil
+	if cfg.Required {
+		return nil, note, fmt.Errorf("%s (FCM is required for APP_ENV production/staging)", note)
 	}
-	note := fmt.Sprintf(
-		"JPush ready provider=jpush app_key=%s apns=%s %s poller=on",
-		cfg.MaskedAppKey(), apnsMode, callbackNote,
-	)
-	return sender, sender, note, nil
+	if tokens == nil {
+		return NoopPush{}, note + "; using NoopPush", nil
+	}
+	return LoggingPush{Tokens: tokens}, note + "; using LoggingPush", nil
 }

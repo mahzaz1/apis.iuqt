@@ -14,7 +14,8 @@ func Async(sender PushSender, userIDs []bson.ObjectID, payload PushPayload) {
 	}
 	ids := append([]bson.ObjectID(nil), userIDs...)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		// Allow FCM SendEach retries (up to ~3 attempts) without blocking the caller.
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = sender.SendToUsers(ctx, ids, payload)
 	}()

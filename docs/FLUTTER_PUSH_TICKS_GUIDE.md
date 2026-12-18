@@ -1,7 +1,7 @@
 # IUQT Flutter — Push Notifications, Message Ticks & Events (Complete Implementation Guide)
 
 **Audience:** Flutter developers and AI coding agents implementing the mobile client.  
-**Scope:** How the **IUQT API expects** the Flutter app to behave for chat delivery ticks, JPush notifications, WebSocket events, and offline sync.  
+**Scope:** How the **IUQT API expects** the Flutter app to behave for chat delivery ticks, WebSocket events, and offline sync.  
 **Backend base URL:** `https://iuqt.novainpk.com`  
 **Do not invent parallel protocols.** Follow these contracts exactly.
 
@@ -18,18 +18,15 @@
 └─────────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────────┐
-│  HOW GREY TICKS GET SET (any ONE is enough; all are idempotent) │
-│  A) JPush device 送达 confirmed (killed / offline; server-side) │
-│  B) Flutter delivery ACK (live message.new / sync / cold start) │
+│  HOW GREY TICKS GET SET (idempotent)                            │
+│  Flutter delivery ACK (live message.new / sync / cold start)    │
 │  NEVER: “WS enqueued message.new” alone                         │
-│  NEVER: “JPush HTTP accepted the push” alone                    │
 └─────────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────────┐
-│  TWO CHANNELS                                                   │
+│  PRIMARY CHANNEL                                                │
 │  WebSocket = realtime chat + receipts while app process alive   │
-│  JPush     = system tray when minimized / killed / not in chat  │
-│  Flutter must keep BOTH correct and dedupe UI                   │
+│  Grey ticks require authenticated delivery ACK from recipient   │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -44,11 +41,7 @@ Push notification showing on the phone is **not** the same as Flutter marking so
 |------|----------------|
 | API | `https://iuqt.novainpk.com` |
 | WebSocket | `wss://iuqt.novainpk.com/api/v1/chat/ws` (JWT as used by existing auth) |
-| JPush AppKey (client) | `e45ecfab284363cbe6e86cca` |
-| JPush Master Secret | **Never in the app** (server only) |
 | Auth | `Authorization: Bearer <access_token>` on all REST below |
-
-Device push token registered with IUQT must be the **JPush Registration ID**, not FCM.
 
 ---
 
@@ -124,7 +117,7 @@ Clear chat without changing app state:
 
 ## 4. Device registration (required for any tray push)
 
-### After login + JPush Registration ID available
+### After login + device push token available
 
 ```http
 POST /api/v1/devices
@@ -133,13 +126,13 @@ Content-Type: application/json
 
 {
   "device_id": "<stable-uuid-you-persist>",
-  "token": "<JPUSH_REGISTRATION_ID>",
+  "token": "<DEVICE_PUSH_TOKEN>",
   "platform": "android"
 }
 ```
 
 `platform` must be `android` or `ios`.  
-Reuse the same `device_id` across launches (upsert). Re-register when Registration ID changes or on `onConnected`.
+Reuse the same `device_id` across launches (upsert). Re-register when the push token changes.
 
 ### Logout
 
@@ -225,7 +218,7 @@ You must ACK when your device **has the message content** and the server might n
 | Cold start after kill | After history sync, ACK all newly fetched messages where you are recipient and status is still `sent` (or you had not acked) |
 | Reconnect after offline | Same after `direction=after` sync |
 | Opened from notification | Sync that `conversation_id`, then ACK those message ids |
-| Live `message.new` while app open | **Required for grey ticks** while in-chat (no tray / no 送达). Server does **not** mark delivered on WS enqueue alone. |
+| Live `message.new` while app open | **Required for grey ticks** while in-chat. Server does **not** mark delivered on WS enqueue alone. |
 
 ### HTTP
 
@@ -266,9 +259,8 @@ Server then notifies **senders** with `message.delivered`.
 
 ### What NOT to do
 
-- Do **not** ACK only because a push was shown if you have not synced message bodies yet (prefer: sync → then ACK).
-- Do **not** skip ACK after kill/offline and expect grey ticks on A’s side from push-accept alone.
-- Server **may** also set delivered via JPush **device 送达** (VIP/status). Your ACK is still the reliable backup.
+- Do **not** ACK only because a notification was shown if you have not synced message bodies yet (prefer: sync → then ACK).
+- Do **not** skip ACK after kill/offline — grey ticks on the sender require your delivery ACK.
 
 ---
 
@@ -322,58 +314,20 @@ While WebSocket is connected:
 4. If **another screen** / inbox:
    - Update badge.
    - Optional in-app banner.
-   - Server may also send JPush if you reported another `conversation_id` or background — **dedupe** by `message_id` so you don’t double-alert.
+   - **Dedupe** by `message_id` so you don’t double-alert if the same message arrives twice.
 5. Keep sending correct `client.visibility`.
 
 ---
 
-## 10. JPush (tray notifications)
+## 10. Notification open path
 
-### Init order
+When the user opens the app from a notification (or cold-starts after being killed):
 
-1. Privacy consent → then enable push.
-2. `addEventHandler` **before** `setup`.
-3. `setup(appKey: e45ecfab284363cbe6e86cca, …)`.
-4. `getRegistrationID` → `POST /api/v1/devices`.
-5. Request notification permission (Android 13+).
-
-### Handlers
-
-| Handler | Use |
-|---------|-----|
-| `onReceiveNotification` | Foreground / arrive — parse extras; maybe in-app UI; **do not** mark read |
-| `onOpenNotification` | User tapped tray — navigate; sync; **delivery ACK**; if chat opened → **read** |
-| `onReceiveMessage` | Custom message channel; same extras often |
-| `onConnected` | Refresh Registration ID + re-register device |
-
-### Extras (always strings) — branch on `type`
-
-#### `new_message`
-
-| Key | Purpose |
-|-----|---------|
-| `type` | `new_message` |
-| `conversation_id` | Open this chat |
-| `message_id` | Highlight / ACK this id |
-| `message_type` | `text` / `image` / `video` / `audio` / `document` / `contact` |
-| `preview` | Notification body helper |
-| `sender_id` / `sender_name` | UI |
-| `group_name` | Present for groups |
-
-**On tap:** open `conversation_id` → sync → `POST .../delivered` with at least `message_id` → if screen shows messages → `POST .../read`.
-
-#### Other push types (handle navigation; no chat ticks)
-
-| `type` | Action |
-|--------|--------|
-| `friend_request` | `request_id`, `user_id`, `user_name` → requests UI |
-| `friend_accepted` | → friends / chat |
-| `group_added` / `group_removed` | `conversation_id`, `group_name` |
-| `incoming_call` | `call_id`, `media_mode`, `call_type`, `caller_*`, `ringing_expires_at` → call UI |
-| `call_cancelled` / `call_ended` / `call_missed` | dismiss call UI by `call_id` |
-| `session_replaced` | force logout / clear session |
-
-Parse `extras` whether map or JSON string (Android often stringifies).
+1. Ensure auth + WebSocket.
+2. Sync the relevant `conversation_id`.
+3. **Delivery ACK** for received message ids.
+4. If the chat screen is open → **mark read**.
+5. Never mark read from notification receive alone.
 
 ---
 
@@ -404,7 +358,7 @@ Parse `extras` whether map or JSON string (Android often stringifies).
 |------|---------|
 | On minimize | Send `client.visibility` `{ "app_state":"background" }` |
 | Expect | System tray push **and/or** WS if socket still alive |
-| Ticks for A | Grey via JPush 送达 and/or your delivery ACK (not via WS enqueue alone) |
+| Ticks for A | Grey via your delivery ACK (not via WS enqueue alone) |
 | On resume | `foreground` + current chat; sync; ACK any gaps; read if chat open |
 | Dedupe | Same `message_id` from WS + push → one UI update |
 
@@ -419,10 +373,10 @@ Parse `extras` whether map or JSON string (Android often stringifies).
 
 | Step | Flutter |
 |------|---------|
-| While dead | OS may show JPush; **you do not run** |
-| Server | May set ✓✓ grey via JPush **device 送达** (not push-accept) |
-| On cold start / noti tap | Init JPush → login session → WS → visibility → sync conversation(s) → **delivery ACK** → if user lands in chat → **read** |
-| Register device | Ensure `POST /devices` so future kills still get pushes |
+| While dead | App process is not running |
+| Server | Does **not** set ✓✓ grey until recipient ACKs after reopen/sync |
+| On cold start / noti tap | Login session → WS → visibility → sync conversation(s) → **delivery ACK** → if user lands in chat → **read** |
+| Register device | Optional `POST /devices` for future push providers |
 
 ### Scenario 6 — App KILLED + Internet OFF
 
@@ -440,8 +394,8 @@ Parse `extras` whether map or JSON string (Android often stringifies).
 AppLifecycle / RouteObserver
   └─ emit client.visibility
 
-JPushService
-  └─ init, handlers, registrationId → DevicesApi.register
+DevicesApi (optional)
+  └─ register / unregister device tokens
 
 ChatSocket
   └─ connect, send, handle envelopes, reconnect backoff
@@ -547,7 +501,7 @@ void onAppResumed() {
 | 1 | Both online, B in chat | Instant message; A: ✓ then ✓✓ then blue on read; no tray |
 | 2 | B airplane mode, A sends | A: single ✓; B later sync → ACK → A ✓✓ |
 | 3 | B minimize + visibility background, A sends | Tray; A ✓✓ when delivered; resume dedupe |
-| 4 | B kill + net on, A sends | Tray if OS allows; A ✓✓ when 送达 or B opens+ACK |
+| 4 | B kill + net on, A sends | A single ✓ until B opens+ACK → ✓✓ |
 | 5 | B kill + net off, A sends | No tray; A single ✓; later sync+ACK |
 | 6 | Tap notification | Opens correct chat; ACK; read only after open |
 | 7 | Group chat | Same tick rules per your membership receipts |
@@ -559,7 +513,6 @@ void onAppResumed() {
 
 ### DO
 
-- Register JPush Registration ID with `/api/v1/devices`.
 - Send `client.visibility` on every lifecycle and chat route change.
 - On every reconnect/cold start: sync with cursor → **delivered ACK** → **read** if chat visible.
 - Upgrade ticks only via `message.sent` / `delivered` / `read` (or history status); never downgrade.
@@ -568,7 +521,6 @@ void onAppResumed() {
 
 ### DON’T
 
-- Put Master Secret in the app.
 - Mark read on notification receive alone.
 - Assume push-accept = delivered for sender ticks.
 - Skip delivery ACK after kill/offline sync.
@@ -581,7 +533,6 @@ void onAppResumed() {
 
 ```dart
 const kApiBase = 'https://iuqt.novainpk.com';
-const kJpushAppKey = 'e45ecfab284363cbe6e86cca';
 
 const kWsMessageSent = 'message.sent';
 const kWsMessageNew = 'message.new';
@@ -590,10 +541,8 @@ const kWsMessageAckDelivered = 'message.ack_delivered';
 const kWsMessageRead = 'message.read';
 const kWsClientVisibility = 'client.visibility';
 const kWsConnectionReady = 'connection.ready';
-
-const kPushNewMessage = 'new_message';
 ```
 
 ---
 
-**End of guide.** Implement in this order: (1) devices + JPush, (2) visibility, (3) socket + ticks, (4) sync + delivered ACK, (5) read, (6) notification open path, (7) scenario QA table above.
+**End of guide.** Implement in this order: (1) visibility, (2) socket + ticks, (3) sync + delivered ACK, (4) read, (5) notification open path, (6) scenario QA table above.
